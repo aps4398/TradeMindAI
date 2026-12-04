@@ -204,7 +204,7 @@ export function BacktestingView({
             <span className="text-xs text-red-500">{error}</span>
           ) : (
             <span className="text-xs text-slate-500">
-              Evaluates closed historical bars chronologically and saves results to SQLite.
+              Evaluates closed historical bars chronologically and saves results to Cloud Firestore.
             </span>
           )}
           <button

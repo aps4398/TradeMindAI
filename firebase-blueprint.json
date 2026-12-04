@@ -1,0 +1,295 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Independent $100,000 virtual demo trading account state, risk limits, and bot configuration owned by an authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 256 },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "initialCapital": { "type": "number" },
+        "availableCash": { "type": "number" },
+        "realizedPnl": { "type": "number" },
+        "dailyStartEquity": { "type": "number" },
+        "dailyResetDate": { "type": "string", "maxLength": 16 },
+        "peakEquity": { "type": "number" },
+        "maxDrawdownPct": { "type": "number" },
+        "tradingHalted": { "type": "boolean" },
+        "haltReason": { "type": "string", "maxLength": 500 },
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "traderName": { "type": "string", "maxLength": 80 },
+        "riskSettings": { "type": "object" },
+        "botConfig": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "uid",
+        "initialCapital",
+        "availableCash",
+        "realizedPnl",
+        "dailyStartEquity",
+        "dailyResetDate",
+        "peakEquity",
+        "maxDrawdownPct",
+        "tradingHalted",
+        "theme",
+        "traderName",
+        "riskSettings",
+        "botConfig",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Holding": {
+      "title": "Holding",
+      "description": "Open simulated spot asset holding for a user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "symbol": { "type": "string", "maxLength": 20 },
+        "quantity": { "type": "number" },
+        "avgEntryPrice": { "type": "number" },
+        "costBasis": { "type": "number" },
+        "stopLoss": { "type": "number" },
+        "takeProfit": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "symbol", "quantity", "avgEntryPrice", "costBasis", "updatedAt"]
+    },
+    "OrderRecord": {
+      "title": "OrderRecord",
+      "description": "Simulated market or limit order record with idempotency key and execution accounting.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "clientOrderId": { "type": "string", "maxLength": 128 },
+        "symbol": { "type": "string", "maxLength": 20 },
+        "side": { "type": "string", "enum": ["BUY", "SELL"] },
+        "type": { "type": "string", "enum": ["MARKET", "LIMIT"] },
+        "status": { "type": "string", "enum": ["PENDING", "FILLED", "CANCELLED", "REJECTED"] },
+        "quantity": { "type": "number" },
+        "requestedPrice": { "type": "number" },
+        "limitPrice": { "type": "number" },
+        "filledPrice": { "type": "number" },
+        "fee": { "type": "number" },
+        "slippageCost": { "type": "number" },
+        "stopLoss": { "type": "number" },
+        "takeProfit": { "type": "number" },
+        "strategyName": { "type": "string", "maxLength": 120 },
+        "reason": { "type": "string", "maxLength": 400 },
+        "rejectionReason": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "filledAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "symbol", "side", "type", "status", "quantity", "requestedPrice", "fee", "slippageCost", "strategyName", "reason", "createdAt"]
+    },
+    "TradeJournalEntry": {
+      "title": "TradeJournalEntry",
+      "description": "Persisted trade journal record with entry/exit prices, fees, and realized P&L.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "symbol": { "type": "string", "maxLength": 20 },
+        "side": { "type": "string", "enum": ["BUY", "SELL"] },
+        "entryPrice": { "type": "number" },
+        "exitPrice": { "type": "number" },
+        "quantity": { "type": "number" },
+        "fees": { "type": "number" },
+        "realizedPnl": { "type": "number" },
+        "entryDate": { "type": "string", "maxLength": 64 },
+        "exitDate": { "type": "string", "maxLength": 64 },
+        "strategy": { "type": "string", "maxLength": 120 },
+        "entryReason": { "type": "string", "maxLength": 400 },
+        "exitReason": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["OPEN", "CLOSED"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "symbol", "side", "entryPrice", "quantity", "fees", "realizedPnl", "entryDate", "strategy", "entryReason", "status", "createdAt"]
+    },
+    "EquityPoint": {
+      "title": "EquityPoint",
+      "description": "Portfolio valuation snapshot over time.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "equity": { "type": "number" },
+        "cash": { "type": "number" },
+        "holdingsValue": { "type": "number" },
+        "unrealizedPnl": { "type": "number" },
+        "realizedPnl": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "timestamp", "equity", "cash", "holdingsValue", "unrealizedPnl", "realizedPnl", "createdAt"]
+    },
+    "StrategyConfig": {
+      "title": "StrategyConfig",
+      "description": "Saved custom quantitative trading strategy.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "type": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 500 },
+        "symbol": { "type": "string", "maxLength": 20 },
+        "timeframe": { "type": "string", "maxLength": 8 },
+        "params": { "type": "object" },
+        "entryRuleSummary": { "type": "string", "maxLength": 300 },
+        "exitRuleSummary": { "type": "string", "maxLength": 300 },
+        "stopLossPct": { "type": "number" },
+        "takeProfitPct": { "type": "number" },
+        "positionSizePct": { "type": "number" },
+        "isBuiltin": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "name", "type", "description", "symbol", "timeframe", "params", "entryRuleSummary", "exitRuleSummary", "stopLossPct", "takeProfitPct", "positionSizePct", "isBuiltin", "createdAt"]
+    },
+    "BacktestRun": {
+      "title": "BacktestRun",
+      "description": "Persisted historical backtest run results.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "symbol": { "type": "string", "maxLength": 20 },
+        "timeframe": { "type": "string", "maxLength": 8 },
+        "strategyId": { "type": "string", "maxLength": 128 },
+        "strategyName": { "type": "string", "maxLength": 120 },
+        "startDate": { "type": "string", "maxLength": 16 },
+        "endDate": { "type": "string", "maxLength": 16 },
+        "initialCapital": { "type": "number" },
+        "feePct": { "type": "number" },
+        "slippagePct": { "type": "number" },
+        "totalReturnPct": { "type": "number" },
+        "netProfit": { "type": "number" },
+        "winRatePct": { "type": "number" },
+        "numTrades": { "type": "number" },
+        "maxDrawdownPct": { "type": "number" },
+        "profitFactor": { "type": "number" },
+        "sharpeRatio": { "type": "number" },
+        "avgWinningTrade": { "type": "number" },
+        "avgLosingTrade": { "type": "number" },
+        "dataSource": { "type": "string", "enum": ["BINANCE_LIVE", "SIMULATED"] },
+        "equityCurve": { "type": "array" },
+        "trades": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "symbol", "timeframe", "strategyId", "strategyName", "startDate", "endDate", "initialCapital", "totalReturnPct", "netProfit", "numTrades", "dataSource", "equityCurve", "trades", "createdAt"]
+    },
+    "NotificationItem": {
+      "title": "NotificationItem",
+      "description": "User-scoped trading, risk, and alert notifications.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 32 },
+        "title": { "type": "string", "maxLength": 120 },
+        "message": { "type": "string", "maxLength": 500 },
+        "symbol": { "type": "string", "maxLength": 20 },
+        "severity": { "type": "string", "enum": ["info", "success", "warning", "error"] },
+        "isRead": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "type", "title", "message", "severity", "isRead", "createdAt"]
+    },
+    "PriceAlert": {
+      "title": "PriceAlert",
+      "description": "User-configured price cross alert.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "symbol": { "type": "string", "maxLength": 20 },
+        "condition": { "type": "string", "enum": ["ABOVE", "BELOW"] },
+        "targetPrice": { "type": "number" },
+        "triggered": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "symbol", "condition", "targetPrice", "triggered", "createdAt"]
+    },
+    "BotLogItem": {
+      "title": "BotLogItem",
+      "description": "Paper trading automation signal and action log.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "symbol": { "type": "string", "maxLength": 20 },
+        "signal": { "type": "string", "enum": ["BUY", "SELL", "HOLD"] },
+        "price": { "type": "number" },
+        "reason": { "type": "string", "maxLength": 400 },
+        "actionTaken": { "type": "string", "maxLength": 400 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "timestamp", "symbol", "signal", "price", "reason", "actionTaken", "createdAt"]
+    },
+    "AIMessage": {
+      "title": "AIMessage",
+      "description": "Persisted Gemini AI Market Analyst chat message.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "maxLength": 8000 },
+        "symbol": { "type": "string", "maxLength": 20 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "role", "content", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Independent $100,000 virtual trading account profile, cash balance, risk limits, and bot configuration for user {userId}."
+    },
+    "/users/{userId}/holdings/{holdingId}": {
+      "schema": { "$ref": "#/entities/Holding" },
+      "description": "Open simulated spot asset holdings owned by user {userId}."
+    },
+    "/users/{userId}/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderRecord" },
+      "description": "Simulated market and limit orders owned by user {userId}."
+    },
+    "/users/{userId}/journal/{tradeId}": {
+      "schema": { "$ref": "#/entities/TradeJournalEntry" },
+      "description": "Trade journal entries owned by user {userId}."
+    },
+    "/users/{userId}/equity/{pointId}": {
+      "schema": { "$ref": "#/entities/EquityPoint" },
+      "description": "Equity curve valuation snapshots owned by user {userId}."
+    },
+    "/users/{userId}/strategies/{strategyId}": {
+      "schema": { "$ref": "#/entities/StrategyConfig" },
+      "description": "Custom strategies saved by user {userId}."
+    },
+    "/users/{userId}/backtests/{backtestId}": {
+      "schema": { "$ref": "#/entities/BacktestRun" },
+      "description": "Historical backtest runs saved by user {userId}."
+    },
+    "/users/{userId}/notifications/{notifId}": {
+      "schema": { "$ref": "#/entities/NotificationItem" },
+      "description": "Trading and risk notifications for user {userId}."
+    },
+    "/users/{userId}/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/PriceAlert" },
+      "description": "Price alerts configured by user {userId}."
+    },
+    "/users/{userId}/bot_logs/{logId}": {
+      "schema": { "$ref": "#/entities/BotLogItem" },
+      "description": "Paper trading bot signal logs for user {userId}."
+    },
+    "/users/{userId}/ai_messages/{msgId}": {
+      "schema": { "$ref": "#/entities/AIMessage" },
+      "description": "Gemini AI Market Analyst chat history for user {userId}."
+    }
+  }
+}

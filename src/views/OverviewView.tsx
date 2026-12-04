@@ -13,6 +13,7 @@ import type {
 } from '../../shared/types.ts';
 import type { NavSection } from '../components/Sidebar.tsx';
 import { AssetAllocationDonut, EquityCurveChart } from '../components/TradingCharts.tsx';
+import { authedFetch } from '../lib/firestoreStore.ts';
 import { formatDateTime, formatPct, formatPrice, formatQty, formatUsd } from '../utils/format.ts';
 
 interface OverviewViewProps {
@@ -49,7 +50,16 @@ export function OverviewView({
     setAiBriefLoading(true);
     setAiBriefError(null);
     try {
-      const res = await fetch('/api/ai/market-summary', { method: 'POST' });
+      const res = await authedFetch('/api/ai/market-summary', {
+        method: 'POST',
+        body: JSON.stringify({
+          portfolioContext: {
+            account,
+            holdings,
+            recentTrades: journal.slice(0, 10),
+          },
+        }),
+      });
       const data = (await res.json()) as { summary?: string; generatedAt?: string; error?: string };
       if (!res.ok) throw new Error(data.error || 'Failed to generate AI brief.');
       setAiBrief(data.summary || '');

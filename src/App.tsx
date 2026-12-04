@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import { BUILTIN_STRATEGIES } from '../shared/strategies.ts';
 import type {
   AccountState,
   AIChatMessage,
@@ -19,99 +21,214 @@ import type {
   TradingOpportunity,
   TradingPair,
 } from '../shared/types.ts';
+import { AuthGate } from './components/AuthGate.tsx';
 import { Sidebar, type NavSection } from './components/Sidebar.tsx';
 import { TopBar } from './components/TopBar.tsx';
-import { OverviewView } from './views/OverviewView.tsx';
-import { LiveMarketsView } from './views/LiveMarketsView.tsx';
-import { TradingTerminalView } from './views/TradingTerminalView.tsx';
+import { auth } from './lib/firebase.ts';
+import {
+  addBotLogInFirestore,
+  appendAIChatPairInFirestore,
+  authedFetch,
+  cancelPendingOrderInFirestore,
+  clearAIChatInFirestore,
+  createAlertInFirestore,
+  DEFAULT_BOT_CONFIG,
+  DEFAULT_RISK_SETTINGS,
+  deleteAlertInFirestore,
+  deleteCustomStrategyInFirestore,
+  ensureUserAccountInitialized,
+  executeTradeViaServerAndFirestore,
+  markAlertTriggeredInFirestore,
+  markAllNotificationsReadInFirestore,
+  resetDemoAccountInFirestore,
+  saveBacktestInFirestore,
+  saveCustomStrategyInFirestore,
+  subscribeUserTradingState,
+  toggleTradingHaltInFirestore,
+  updateBotConfigInFirestore,
+  updateHoldingBracketsInFirestore,
+  updateRiskSettingsInFirestore,
+} from './lib/firestoreStore.ts';
 import { AIAnalystView } from './views/AIAnalystView.tsx';
-import { StrategyLabView } from './views/StrategyLabView.tsx';
 import { BacktestingView } from './views/BacktestingView.tsx';
+import { LiveMarketsView } from './views/LiveMarketsView.tsx';
+import { OverviewView } from './views/OverviewView.tsx';
 import { PortfolioView } from './views/PortfolioView.tsx';
 import { RiskManagementView } from './views/RiskManagementView.tsx';
-import { TradeJournalView } from './views/TradeJournalView.tsx';
 import { SettingsView } from './views/SettingsView.tsx';
-
-interface BootstrapPayload {
-  tickers: TickerSnapshot[];
-  dataSource: DataSource;
-  account: AccountState;
-  holdings: Holding[];
-  orders: OrderRecord[];
-  journal: TradeJournalEntry[];
-  equityHistory: EquityPoint[];
-  riskSettings: RiskSettings;
-  strategies: StrategyConfig[];
-  backtestRuns: BacktestResult[];
-  botConfig: BotConfig;
-  botLogs: BotLogEntry[];
-  notifications: AppNotification[];
-  priceAlerts: PriceAlert[];
-  aiMessages: AIChatMessage[];
-  opportunities: TradingOpportunity[];
-}
+import { StrategyLabView } from './views/StrategyLabView.tsx';
+import { TradeJournalView } from './views/TradeJournalView.tsx';
+import { TradingTerminalView } from './views/TradingTerminalView.tsx';
 
 export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [accountLoading, setAccountLoading] = useState(true);
+  const [initError, setInitError] = useState<string | null>(null);
+
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
   const [selectedSymbol, setSelectedSymbol] = useState<TradingPair>('BTC/USDT');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
-  const [state, setState] = useState<BootstrapPayload | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  // Public Market Data State
+  const [tickers, setTickers] = useState<TickerSnapshot[]>([]);
+  const [dataSource, setDataSource] = useState<DataSource>('BINANCE_LIVE');
+  const [opportunities, setOpportunities] = useState<TradingOpportunity[]>([]);
+
+  // Per-User Cloud Firestore Trading State
+  const [rawAccount, setRawAccount] = useState<AccountState | null>(null);
+  const [riskSettings, setRiskSettings] = useState<RiskSettings>(DEFAULT_RISK_SETTINGS);
+  const [botConfig, setBotConfig] = useState<BotConfig>(DEFAULT_BOT_CONFIG);
+  const [rawHoldings, setRawHoldings] = useState<Holding[]>([]);
+  const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [journal, setJournal] = useState<TradeJournalEntry[]>([]);
+  const [equityHistory, setEquityHistory] = useState<EquityPoint[]>([]);
+  const [strategies, setStrategies] = useState<StrategyConfig[]>(BUILTIN_STRATEGIES);
+  const [backtestRuns, setBacktestRuns] = useState<BacktestResult[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [priceAlerts, setPriceAlerts] = useState<PriceAlert[]>([]);
+  const [botLogs, setBotLogs] = useState<BotLogEntry[]>([]);
+  const [aiMessages, setAiMessages] = useState<AIChatMessage[]>([]);
+
   const [backtestPreset, setBacktestPreset] = useState<{
     strategyId: string;
     symbol: TradingPair;
     timeframe: Timeframe;
   } | null>(null);
 
-  const fetchBootstrap = useCallback(async () => {
+  // Trigger locks to prevent duplicate fills
+  const triggerInFlightRef = useRef(false);
+  const firedTriggerKeysRef = useRef<Set<string>>(new Set());
+  const botTickInFlightRef = useRef(false);
+
+  // 1. Firebase Authentication Observer
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (!nextUser) {
+        setRawAccount(null);
+        setRawHoldings([]);
+        setOrders([]);
+        setJournal([]);
+        setEquityHistory([]);
+        setStrategies(BUILTIN_STRATEGIES);
+        setBacktestRuns([]);
+        setNotifications([]);
+        setPriceAlerts([]);
+        setBotLogs([]);
+        setAiMessages([]);
+        setAccountLoading(false);
+        setInitError(null);
+        firedTriggerKeysRef.current.clear();
+      }
+    });
+    return unsub;
+  }, []);
+
+  // 2. Per-User Firestore Initialization & Real-Time Listeners
+  const bootUserFirestore = useCallback(async (currentUser: User) => {
+    setAccountLoading(true);
+    setInitError(null);
     try {
-      const res = await fetch('/api/bootstrap');
-      if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);
-      const data = (await res.json()) as BootstrapPayload;
-      setState(data);
-      setLoadError(null);
+      await ensureUserAccountInitialized(currentUser);
     } catch (err) {
-      setLoadError(err instanceof Error ? err.message : 'Unable to connect to TradeMind backend.');
-    } finally {
-      setLoading(false);
+      setInitError(err instanceof Error ? err.message : 'Unable to initialize $100,000 demo ledger.');
+      setAccountLoading(false);
+      return () => {};
     }
+
+    const unsub = subscribeUserTradingState(currentUser.uid, {
+      onAccount: (acct, rs, bc) => {
+        setRawAccount(acct);
+        setRiskSettings(rs);
+        setBotConfig(bc);
+        setAccountLoading(false);
+      },
+      onHoldings: setRawHoldings,
+      onOrders: setOrders,
+      onJournal: setJournal,
+      onEquity: setEquityHistory,
+      onCustomStrategies: setStrategies,
+      onBacktests: setBacktestRuns,
+      onNotifications: setNotifications,
+      onAlerts: setPriceAlerts,
+      onBotLogs: setBotLogs,
+      onAIMessages: setAiMessages,
+    });
+
+    return unsub;
   }, []);
 
   useEffect(() => {
-    void fetchBootstrap();
-  }, [fetchBootstrap]);
+    if (!user) return;
+    let active = true;
+    let unsub: (() => void) | undefined;
 
-  // Sync Tailwind dark mode class with persisted riskSettings.theme
+    void bootUserFirestore(user).then((fn) => {
+      if (active) {
+        unsub = fn;
+      } else {
+        fn();
+      }
+    });
+
+    return () => {
+      active = false;
+      if (unsub) unsub();
+    };
+  }, [user, bootUserFirestore]);
+
+  // 3. Theme Sync
   useEffect(() => {
-    const theme = state?.riskSettings.theme || 'dark';
+    const theme = riskSettings.theme || 'dark';
     document.documentElement.classList.toggle('dark', theme === 'dark');
-  }, [state?.riskSettings.theme]);
+  }, [riskSettings.theme]);
 
-  // Real-time WebSocket subscription to /ws
+  // 4. Public Live Market Data (REST + WebSocket)
   useEffect(() => {
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws`;
+    let closedByUser = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-    let closedByUser = false;
 
-    const connect = () => {
+    const loadInitialMarkets = async () => {
       try {
-        ws = new WebSocket(wsUrl);
+        const [mktRes, oppRes] = await Promise.all([
+          fetch('/api/markets'),
+          fetch('/api/markets/opportunities'),
+        ]);
+        if (mktRes.ok) {
+          const data = (await mktRes.json()) as {
+            tickers: TickerSnapshot[];
+            dataSource: DataSource;
+          };
+          setTickers(data.tickers);
+          setDataSource(data.dataSource);
+        }
+        if (oppRes.ok) {
+          const oppData = (await oppRes.json()) as { opportunities: TradingOpportunity[] };
+          setOpportunities(oppData.opportunities || []);
+        }
+      } catch {
+        // retry via interval
+      }
+    };
+
+    void loadInitialMarkets();
+
+    const connectWs = () => {
+      try {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
         ws.onmessage = (event) => {
           try {
             const msg = JSON.parse(String(event.data)) as {
               event: string;
-              data: Record<string, unknown>;
+              data: { tickers?: TickerSnapshot[]; dataSource?: DataSource };
             };
-            if (msg.event === 'TICKERS') {
-              const tickers = msg.data.tickers as TickerSnapshot[];
-              const dataSource = msg.data.dataSource as DataSource;
-              setState((prev) => (prev ? { ...prev, tickers, dataSource } : prev));
-            } else if (msg.event === 'STATE_SYNC') {
-              setState((prev) => (prev ? { ...prev, ...msg.data } : prev));
+            if (msg.event === 'TICKERS' && msg.data.tickers) {
+              setTickers(msg.data.tickers);
+              if (msg.data.dataSource) setDataSource(msg.data.dataSource);
             }
           } catch {
             // ignore malformed frame
@@ -119,47 +236,61 @@ export default function App() {
         };
         ws.onclose = () => {
           if (!closedByUser) {
-            reconnectTimer = setTimeout(connect, 4000);
+            reconnectTimer = setTimeout(connectWs, 4000);
           }
         };
       } catch {
-        // ignore ws connect error
+        // ignore ws error
       }
     };
 
-    connect();
+    connectWs();
 
-    // Fallback REST ticker poll in case WebSocket is unavailable
     const poll = setInterval(async () => {
       try {
         const res = await fetch('/api/markets');
         if (res.ok) {
-          const data = (await res.json()) as { tickers: TickerSnapshot[]; dataSource: DataSource };
-          setState((prev) =>
-            prev ? { ...prev, tickers: data.tickers, dataSource: data.dataSource } : prev
-          );
+          const data = (await res.json()) as {
+            tickers: TickerSnapshot[];
+            dataSource: DataSource;
+          };
+          setTickers(data.tickers);
+          setDataSource(data.dataSource);
+        }
+      } catch {
+        // ignore poll failure
+      }
+    }, 10000);
+
+    const oppPoll = setInterval(async () => {
+      try {
+        const res = await fetch('/api/markets/opportunities');
+        if (res.ok) {
+          const data = (await res.json()) as { opportunities: TradingOpportunity[] };
+          setOpportunities(data.opportunities || []);
         }
       } catch {
         // ignore
       }
-    }, 10000);
+    }, 45000);
 
     return () => {
       closedByUser = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       clearInterval(poll);
+      clearInterval(oppPoll);
       if (ws) ws.close();
     };
   }, []);
 
-  // Dynamically re-mark holdings & account metrics against live ticker prices
+  // 5. Real-Time Mark-to-Market Valuation
   const liveComputed = useMemo(() => {
-    if (!state) return null;
-    const priceMap = new Map(state.tickers.map((t) => [t.symbol, t.price]));
+    if (!rawAccount) return null;
+    const priceMap = new Map(tickers.map((t) => [t.symbol, t.price]));
     let holdingsValue = 0;
     let totalCostBasis = 0;
 
-    const rawHoldings = state.holdings.map((h) => {
+    const marked = rawHoldings.map((h) => {
       const currentPrice = priceMap.get(h.symbol) ?? h.currentPrice;
       const marketValue = h.quantity * currentPrice;
       const unrealizedPnl = marketValue - h.costBasis;
@@ -175,42 +306,281 @@ export default function App() {
       };
     });
 
-    const totalEquity = state.account.availableCash + holdingsValue;
+    const totalEquity = rawAccount.availableCash + holdingsValue;
     const unrealizedPnl = holdingsValue - totalCostBasis;
-    const todaysPnl = totalEquity - state.account.dailyStartEquity;
+    const todaysPnl = totalEquity - rawAccount.dailyStartEquity;
     const dailyPnlPct =
-      state.account.dailyStartEquity > 0
-        ? (todaysPnl / state.account.dailyStartEquity) * 100
-        : 0;
+      rawAccount.dailyStartEquity > 0 ? (todaysPnl / rawAccount.dailyStartEquity) * 100 : 0;
     const totalReturnPct =
-      state.account.initialCapital > 0
-        ? ((totalEquity - state.account.initialCapital) / state.account.initialCapital) * 100
+      rawAccount.initialCapital > 0
+        ? ((totalEquity - rawAccount.initialCapital) / rawAccount.initialCapital) * 100
         : 0;
-    const peakEquity = Math.max(state.account.peakEquity, totalEquity);
+    const peakEquity = Math.max(rawAccount.peakEquity, totalEquity);
     const currentDrawdownPct =
       peakEquity > 0 ? Math.max(0, ((peakEquity - totalEquity) / peakEquity) * 100) : 0;
 
-    const holdings: Holding[] = rawHoldings.map((h) => ({
+    const closedTrades = journal.filter((j) => j.status === 'CLOSED');
+    const winningTrades = closedTrades.filter((j) => j.realizedPnl > 0).length;
+    const winRatePct =
+      closedTrades.length > 0 ? (winningTrades / closedTrades.length) * 100 : 0;
+
+    const holdings: Holding[] = marked.map((h) => ({
       ...h,
       allocationPct: totalEquity > 0 ? (h.marketValue / totalEquity) * 100 : 0,
     }));
 
     const account: AccountState = {
-      ...state.account,
+      ...rawAccount,
       holdingsValue,
       totalEquity,
       unrealizedPnl,
       todaysPnl,
       dailyPnlPct,
       totalReturnPct,
+      winRatePct,
+      activePositionsCount: holdings.length,
       currentDrawdownPct,
-      maxDrawdownPct: Math.max(state.account.maxDrawdownPct, currentDrawdownPct),
+      maxDrawdownPct: Math.max(rawAccount.maxDrawdownPct, currentDrawdownPct),
     };
 
     return { account, holdings };
-  }, [state]);
+  }, [rawAccount, rawHoldings, tickers, journal]);
 
-  // Mutation handlers
+  // 6. Live Price Trigger Monitor (Pending Limit Fills, SL/TP Brackets, Price Alerts)
+  useEffect(() => {
+    if (!user || !liveComputed || tickers.length === 0) return;
+    if (triggerInFlightRef.current) return;
+
+    const priceMap = new Map(tickers.map((t) => [t.symbol, t.price]));
+    const pendingLimit = orders.find((o) => {
+      if (o.status !== 'PENDING' || o.limitPrice === null) return false;
+      if (firedTriggerKeysRef.current.has(`lim_${o.id}`)) return false;
+      const p = priceMap.get(o.symbol);
+      if (!p) return false;
+      return (o.side === 'BUY' && p <= o.limitPrice) || (o.side === 'SELL' && p >= o.limitPrice);
+    });
+
+    const bracketHolding = liveComputed.holdings.find((h) => {
+      const p = priceMap.get(h.symbol);
+      if (!p) return false;
+      const slHit = h.stopLoss !== null && p <= h.stopLoss;
+      const tpHit = h.takeProfit !== null && p >= h.takeProfit;
+      if (!slHit && !tpHit) return false;
+      const key = `brk_${h.symbol}_${h.updatedAt}`;
+      return !firedTriggerKeysRef.current.has(key);
+    });
+
+    const triggeredAlert = riskSettings.priceAlertsEnabled
+      ? priceAlerts.find((a) => {
+          if (a.triggered || firedTriggerKeysRef.current.has(`alt_${a.id}`)) return false;
+          const p = priceMap.get(a.symbol);
+          if (!p) return false;
+          return (a.condition === 'ABOVE' && p >= a.targetPrice) || (a.condition === 'BELOW' && p <= a.targetPrice);
+        })
+      : undefined;
+
+    if (!pendingLimit && !bracketHolding && !triggeredAlert) return;
+
+    const runTriggers = async () => {
+      triggerInFlightRef.current = true;
+      try {
+        if (pendingLimit) {
+          const trigKey = `lim_${pendingLimit.id}`;
+          firedTriggerKeysRef.current.add(trigKey);
+          await executeTradeViaServerAndFirestore({
+            uid: user.uid,
+            account: liveComputed.account,
+            holdings: liveComputed.holdings,
+            riskSettings,
+            journal,
+            existingPendingOrderId: pendingLimit.id,
+            clientOrderId: trigKey,
+            payload: {
+              symbol: pendingLimit.symbol,
+              side: pendingLimit.side,
+              type: 'LIMIT',
+              quantity: pendingLimit.quantity,
+              limitPrice: pendingLimit.limitPrice,
+              stopLoss: pendingLimit.stopLoss,
+              takeProfit: pendingLimit.takeProfit,
+              strategyName: pendingLimit.strategyName,
+              reason: `Limit ${pendingLimit.side} filled at $${pendingLimit.limitPrice?.toLocaleString()}`,
+            },
+          });
+        } else if (bracketHolding) {
+          const p = priceMap.get(bracketHolding.symbol)!;
+          const slHit = bracketHolding.stopLoss !== null && p <= bracketHolding.stopLoss;
+          const trigKey = `brk_${bracketHolding.symbol}_${bracketHolding.updatedAt}`;
+          firedTriggerKeysRef.current.add(trigKey);
+          await executeTradeViaServerAndFirestore({
+            uid: user.uid,
+            account: liveComputed.account,
+            holdings: liveComputed.holdings,
+            riskSettings,
+            journal,
+            clientOrderId: trigKey,
+            payload: {
+              symbol: bracketHolding.symbol,
+              side: 'SELL',
+              type: 'MARKET',
+              quantity: bracketHolding.quantity,
+              strategyName: slHit ? 'Stop-Loss Guard' : 'Take-Profit Target',
+              reason: slHit
+                ? `Stop-loss triggered @ $${p.toLocaleString()}`
+                : `Take-profit triggered @ $${p.toLocaleString()}`,
+            },
+          });
+        } else if (triggeredAlert) {
+          const p = priceMap.get(triggeredAlert.symbol)!;
+          firedTriggerKeysRef.current.add(`alt_${triggeredAlert.id}`);
+          await markAlertTriggeredInFirestore(user.uid, triggeredAlert, p);
+        }
+      } catch (err) {
+        console.error('[TRIGGER_ERR]', err instanceof Error ? err.message : err);
+      } finally {
+        triggerInFlightRef.current = false;
+      }
+    };
+
+    void runTriggers();
+  }, [user, liveComputed, tickers, orders, priceAlerts, riskSettings, journal]);
+
+  // 7. Automated Paper Trading Bot Runner
+  const executeBotTick = useCallback(async () => {
+    if (!user || !liveComputed || botTickInFlightRef.current) return;
+    botTickInFlightRef.current = true;
+    try {
+      const strategy =
+        strategies.find((s) => s.id === botConfig.strategyId) || strategies[0];
+      if (!strategy) return;
+
+      const evalRes = await authedFetch('/api/bot/evaluate', {
+        method: 'POST',
+        body: JSON.stringify({
+          strategy,
+          pairs: botConfig.pairs,
+        }),
+      });
+      if (!evalRes.ok) return;
+      const evalData = (await evalRes.json()) as {
+        evaluations: Array<{
+          symbol: TradingPair;
+          signal: 'BUY' | 'SELL' | 'HOLD';
+          reason: string;
+          price: number;
+        }>;
+        timestamp: string;
+      };
+
+      let workingAccount = liveComputed.account;
+      let workingHoldings = liveComputed.holdings;
+      let totalTradesDelta = 0;
+      let pnlDeltaTotal = 0;
+
+      for (const ev of evalData.evaluations) {
+        const existingPos = workingHoldings.find((h) => h.symbol === ev.symbol);
+        let actionTaken = 'Monitored (No trade)';
+        let orderId: string | null = null;
+
+        if (ev.signal === 'BUY' && !existingPos && ev.price > 0) {
+          const targetUsd = Math.min(
+            workingAccount.availableCash * 0.95,
+            workingAccount.totalEquity * (botConfig.maxPositionPct / 100)
+          );
+          const qty = Number((targetUsd / ev.price).toFixed(6));
+          if (qty * ev.price >= 25) {
+            const sl = Number((ev.price * (1 - botConfig.stopLossPct / 100)).toFixed(4));
+            const tp = Number((ev.price * (1 + botConfig.takeProfitPct / 100)).toFixed(4));
+            const tradeRes = await executeTradeViaServerAndFirestore({
+              uid: user.uid,
+              account: workingAccount,
+              holdings: workingHoldings,
+              riskSettings,
+              journal,
+              payload: {
+                symbol: ev.symbol,
+                side: 'BUY',
+                type: 'MARKET',
+                quantity: qty,
+                stopLoss: sl,
+                takeProfit: tp,
+                strategyName: `Bot: ${strategy.name}`,
+                reason: ev.reason,
+              },
+            });
+            if (tradeRes.success && tradeRes.order) {
+              orderId = tradeRes.order.id;
+              totalTradesDelta += 1;
+              actionTaken = `Executed BUY ${qty} ${ev.symbol} @ $${tradeRes.order.filledPrice?.toLocaleString()}`;
+              workingAccount = {
+                ...workingAccount,
+                availableCash: Math.max(0, workingAccount.availableCash - qty * ev.price),
+              };
+            } else {
+              actionTaken = `Blocked by Risk Engine: ${tradeRes.error || 'Rejected'}`;
+            }
+          }
+        } else if (ev.signal === 'SELL' && existingPos && existingPos.quantity > 0) {
+          const tradeRes = await executeTradeViaServerAndFirestore({
+            uid: user.uid,
+            account: workingAccount,
+            holdings: workingHoldings,
+            riskSettings,
+            journal,
+            payload: {
+              symbol: ev.symbol,
+              side: 'SELL',
+              type: 'MARKET',
+              quantity: existingPos.quantity,
+              strategyName: `Bot: ${strategy.name}`,
+              reason: ev.reason,
+            },
+          });
+          if (tradeRes.success && tradeRes.order) {
+            orderId = tradeRes.order.id;
+            totalTradesDelta += 1;
+            pnlDeltaTotal += tradeRes.realizedPnlDelta || 0;
+            actionTaken = `Executed SELL ${existingPos.quantity} ${ev.symbol} @ $${tradeRes.order.filledPrice?.toLocaleString()}`;
+            workingHoldings = workingHoldings.filter((h) => h.symbol !== ev.symbol);
+          } else {
+            actionTaken = `Sell rejected: ${tradeRes.error || 'Rejected'}`;
+          }
+        }
+
+        await addBotLogInFirestore(user.uid, {
+          timestamp: evalData.timestamp,
+          symbol: ev.symbol,
+          signal: ev.signal,
+          price: ev.price,
+          reason: ev.reason,
+          actionTaken,
+          orderId,
+        });
+      }
+
+      await updateBotConfigInFirestore(user.uid, {
+        ...botConfig,
+        totalTrades: botConfig.totalTrades + totalTradesDelta,
+        botPnl: Math.round((botConfig.botPnl + pnlDeltaTotal) * 10000) / 10000,
+        lastTickAt: evalData.timestamp,
+      });
+    } catch (err) {
+      console.error('[BOT_TICK_ERR]', err instanceof Error ? err.message : err);
+    } finally {
+      botTickInFlightRef.current = false;
+    }
+  }, [user, liveComputed, strategies, botConfig, riskSettings, journal]);
+
+  useEffect(() => {
+    if (!user || botConfig.status !== 'RUNNING') return;
+    const ms = Math.max(10000, (botConfig.intervalSec || 30) * 1000);
+    const timer = setInterval(() => {
+      void executeBotTick();
+    }, ms);
+    return () => clearInterval(timer);
+  }, [user, botConfig.status, botConfig.intervalSec, executeBotTick]);
+
+  // Mutation Handlers
   const handlePlaceOrder = async (payload: {
     symbol: TradingPair;
     side: 'BUY' | 'SELL';
@@ -221,50 +591,22 @@ export default function App() {
     takeProfit?: number | null;
     reason?: string;
   }) => {
-    const res = await fetch('/api/orders', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+    if (!user || !liveComputed) {
+      return { success: false, error: 'Account session is not ready.' };
+    }
+    return executeTradeViaServerAndFirestore({
+      uid: user.uid,
+      account: liveComputed.account,
+      holdings: liveComputed.holdings,
+      riskSettings,
+      journal,
+      payload,
     });
-    const data = (await res.json()) as {
-      success: boolean;
-      error?: string;
-      order?: OrderRecord;
-      account?: AccountState;
-      holdings?: Holding[];
-      orders?: OrderRecord[];
-      journal?: TradeJournalEntry[];
-      equityHistory?: EquityPoint[];
-      notifications?: AppNotification[];
-    };
-
-    setState((prev) =>
-      prev
-        ? {
-            ...prev,
-            account: data.account ?? prev.account,
-            holdings: data.holdings ?? prev.holdings,
-            orders: data.orders ?? prev.orders,
-            journal: data.journal ?? prev.journal,
-            equityHistory: data.equityHistory ?? prev.equityHistory,
-            notifications: data.notifications ?? prev.notifications,
-          }
-        : prev
-    );
-
-    return {
-      success: Boolean(data.success),
-      error: data.error,
-      order: data.order,
-    };
   };
 
   const handleCancelOrder = async (id: string) => {
-    const res = await fetch(`/api/orders/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (res.ok) {
-      const data = (await res.json()) as { orders: OrderRecord[] };
-      setState((prev) => (prev ? { ...prev, orders: data.orders } : prev));
-    }
+    if (!user) return;
+    await cancelPendingOrderInFirestore(user.uid, id);
   };
 
   const handleUpdateBrackets = async (
@@ -272,79 +614,30 @@ export default function App() {
     stopLoss: number | null,
     takeProfit: number | null
   ) => {
-    const res = await fetch('/api/holdings/brackets', {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbol, stopLoss, takeProfit }),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { account: AccountState; holdings: Holding[] };
-      setState((prev) =>
-        prev ? { ...prev, account: data.account, holdings: data.holdings } : prev
-      );
-    }
+    if (!user) return;
+    await updateHoldingBracketsInFirestore(user.uid, symbol, stopLoss, takeProfit);
   };
 
   const handleUpdateRiskSettings = async (patch: Partial<RiskSettings>) => {
-    const res = await fetch('/api/risk/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as {
-        riskSettings: RiskSettings;
-        notifications: AppNotification[];
-      };
-      setState((prev) =>
-        prev
-          ? {
-              ...prev,
-              riskSettings: data.riskSettings,
-              notifications: data.notifications,
-            }
-          : prev
-      );
-    }
+    if (!user) return;
+    await updateRiskSettingsInFirestore(user.uid, riskSettings, patch);
   };
 
   const handleToggleHalt = async (halted: boolean, reason?: string) => {
-    const res = await fetch('/api/risk/halt', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ halted, reason }),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as {
-        account: AccountState;
-        notifications: AppNotification[];
-      };
-      setState((prev) =>
-        prev ? { ...prev, account: data.account, notifications: data.notifications } : prev
-      );
-    }
+    if (!user) return;
+    await toggleTradingHaltInFirestore(user.uid, halted, reason);
   };
 
   const handleSaveStrategy = async (
     payload: Omit<StrategyConfig, 'id' | 'isBuiltin' | 'createdAt'>
   ) => {
-    const res = await fetch('/api/strategies', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { strategies: StrategyConfig[] };
-      setState((prev) => (prev ? { ...prev, strategies: data.strategies } : prev));
-    }
+    if (!user) return;
+    await saveCustomStrategyInFirestore(user.uid, payload);
   };
 
   const handleDeleteStrategy = async (id: string) => {
-    const res = await fetch(`/api/strategies/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (res.ok) {
-      const data = (await res.json()) as { strategies: StrategyConfig[] };
-      setState((prev) => (prev ? { ...prev, strategies: data.strategies } : prev));
-    }
+    if (!user) return;
+    await deleteCustomStrategyInFirestore(user.uid, id);
   };
 
   const handleRunBacktest = async (payload: {
@@ -357,54 +650,43 @@ export default function App() {
     feePct: number;
     slippagePct: number;
   }) => {
-    const res = await fetch('/api/backtest', {
+    if (!user) throw new Error('Authentication required.');
+    const strat = strategies.find((s) => s.id === payload.strategyId);
+    const res = await authedFetch('/api/backtest', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({ ...payload, strategy: strat }),
     });
-    const data = (await res.json()) as {
-      result?: BacktestResult;
-      backtestRuns?: BacktestResult[];
-      error?: string;
-    };
+    const data = (await res.json()) as { result?: BacktestResult; error?: string };
     if (!res.ok || !data.result) {
       throw new Error(data.error || 'Backtest execution failed.');
     }
-    setState((prev) =>
-      prev ? { ...prev, backtestRuns: data.backtestRuns || prev.backtestRuns } : prev
-    );
+    await saveBacktestInFirestore(user.uid, data.result);
     return data.result;
   };
 
   const handleUpdateBotConfig = async (patch: Partial<BotConfig>) => {
-    const res = await fetch('/api/bot/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { botConfig: BotConfig };
-      setState((prev) => (prev ? { ...prev, botConfig: data.botConfig } : prev));
-    }
+    if (!user) return;
+    const nextStrategy = patch.strategyId
+      ? strategies.find((s) => s.id === patch.strategyId)
+      : undefined;
+    const next: BotConfig = {
+      ...botConfig,
+      ...patch,
+      strategyName: nextStrategy ? nextStrategy.name : patch.strategyName ?? botConfig.strategyName,
+    };
+    await updateBotConfigInFirestore(user.uid, next);
   };
 
   const handleSetBotStatus = async (status: 'RUNNING' | 'PAUSED' | 'STOPPED') => {
-    const res = await fetch('/api/bot/status', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status }),
+    if (!user) return;
+    const now = new Date().toISOString();
+    await updateBotConfigInFirestore(user.uid, {
+      ...botConfig,
+      status,
+      startedAt: status === 'RUNNING' && !botConfig.startedAt ? now : botConfig.startedAt,
     });
-    if (res.ok) {
-      const data = (await res.json()) as Partial<BootstrapPayload>;
-      setState((prev) => (prev ? { ...prev, ...data } : prev));
-    }
-  };
-
-  const handleBotTickNow = async () => {
-    const res = await fetch('/api/bot/tick', { method: 'POST' });
-    if (res.ok) {
-      const data = (await res.json()) as Partial<BootstrapPayload>;
-      setState((prev) => (prev ? { ...prev, ...data } : prev));
+    if (status === 'RUNNING') {
+      void executeBotTick();
     }
   };
 
@@ -413,75 +695,72 @@ export default function App() {
     condition: 'ABOVE' | 'BELOW',
     targetPrice: number
   ) => {
-    const res = await fetch('/api/alerts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ symbol, condition, targetPrice }),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as {
-        priceAlerts: PriceAlert[];
-        notifications: AppNotification[];
-      };
-      setState((prev) =>
-        prev
-          ? {
-              ...prev,
-              priceAlerts: data.priceAlerts,
-              notifications: data.notifications,
-            }
-          : prev
-      );
-    }
+    if (!user) return;
+    await createAlertInFirestore(user.uid, symbol, condition, targetPrice);
   };
 
   const handleDeleteAlert = async (id: string) => {
-    const res = await fetch(`/api/alerts/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (res.ok) {
-      const data = (await res.json()) as { priceAlerts: PriceAlert[] };
-      setState((prev) => (prev ? { ...prev, priceAlerts: data.priceAlerts } : prev));
-    }
+    if (!user) return;
+    await deleteAlertInFirestore(user.uid, id);
   };
 
   const handleMarkAllRead = async () => {
-    const res = await fetch('/api/notifications/read-all', { method: 'POST' });
-    if (res.ok) {
-      const data = (await res.json()) as { notifications: AppNotification[] };
-      setState((prev) => (prev ? { ...prev, notifications: data.notifications } : prev));
-    }
+    if (!user) return;
+    await markAllNotificationsReadInFirestore(user.uid, notifications);
   };
 
   const handleResetAccount = async () => {
-    const res = await fetch('/api/account/reset', { method: 'POST' });
-    if (res.ok) {
-      const data = (await res.json()) as Partial<BootstrapPayload>;
-      setState((prev) => (prev ? { ...prev, ...data } : prev));
-    }
+    if (!user) return;
+    firedTriggerKeysRef.current.clear();
+    await resetDemoAccountInFirestore(user.uid);
   };
 
-  if (loading) {
+  const handleSignOut = async () => {
+    await signOut(auth);
+  };
+
+  // Render Gates
+  if (!authReady) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[#090B0F] text-sm text-slate-400">
-        Initializing TradeMind AI Trading OS &amp; $100,000 Demo Ledger...
+        Verifying session...
       </div>
     );
   }
 
-  if (loadError || !state || !liveComputed) {
+  if (!user) {
+    return <AuthGate />;
+  }
+
+  if (accountLoading || !liveComputed) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-[#090B0F] p-6 text-center text-sm text-slate-300">
-        <p className="font-semibold text-red-400">Failed to initialize TradeMind AI</p>
-        <p className="text-xs text-slate-500">{loadError}</p>
-        <button
-          type="button"
-          onClick={() => {
-            setLoading(true);
-            void fetchBootstrap();
-          }}
-          className="rounded bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
-        >
-          Retry Connection
-        </button>
+        {initError ? (
+          <>
+            <p className="font-semibold text-red-400">Failed to load $100,000 Demo Account</p>
+            <p className="max-w-md text-xs text-slate-500">{initError}</p>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => void bootUserFirestore(user)}
+                className="rounded bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+              >
+                Retry Sync
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSignOut()}
+                className="rounded border border-[#1E2533] px-4 py-2 text-xs font-medium text-slate-300 hover:bg-[#161B26]"
+              >
+                Sign Out
+              </button>
+            </div>
+          </>
+        ) : (
+          <span className="text-slate-400">
+            Synchronizing Cloud Firestore &amp; $100,000 Virtual Capital Ledger...
+          </span>
+        )}
       </div>
     );
   }
@@ -495,17 +774,18 @@ export default function App() {
         onSelect={setActiveSection}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
-        botStatus={state.botConfig.status}
+        botStatus={botConfig.status}
         tradingHalted={account.tradingHalted}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
         <TopBar
           activeSection={activeSection}
-          tickers={state.tickers}
-          dataSource={state.dataSource}
-          notifications={state.notifications}
-          traderName={state.riskSettings.traderName}
+          tickers={tickers}
+          dataSource={dataSource}
+          notifications={notifications}
+          traderName={riskSettings.traderName}
+          userEmail={user.email}
           onOpenMobileNav={() => setMobileNavOpen(true)}
           onSelectSymbolAndNavigate={(sym, sec = 'terminal') => {
             setSelectedSymbol(sym);
@@ -513,6 +793,7 @@ export default function App() {
           }}
           onNavigate={setActiveSection}
           onMarkAllRead={handleMarkAllRead}
+          onSignOut={handleSignOut}
         />
 
         <main className="mx-auto w-full max-w-[1600px] flex-1 p-4 sm:p-6">
@@ -520,12 +801,12 @@ export default function App() {
             <OverviewView
               account={account}
               holdings={holdings}
-              tickers={state.tickers}
-              dataSource={state.dataSource}
-              equityHistory={state.equityHistory}
-              journal={state.journal}
-              opportunities={state.opportunities}
-              riskSettings={state.riskSettings}
+              tickers={tickers}
+              dataSource={dataSource}
+              equityHistory={equityHistory}
+              journal={journal}
+              opportunities={opportunities}
+              riskSettings={riskSettings}
               onNavigate={setActiveSection}
               onOpenPairInTerminal={(sym) => {
                 setSelectedSymbol(sym);
@@ -536,39 +817,43 @@ export default function App() {
 
           {activeSection === 'markets' && (
             <LiveMarketsView
-              tickers={state.tickers}
+              tickers={tickers}
               selectedSymbol={selectedSymbol}
               onSelectSymbol={setSelectedSymbol}
               onOpenInTerminal={(sym) => {
                 setSelectedSymbol(sym);
                 setActiveSection('terminal');
               }}
-              priceAlerts={state.priceAlerts}
+              priceAlerts={priceAlerts}
               onCreateAlert={handleCreateAlert}
               onDeleteAlert={handleDeleteAlert}
-              theme={state.riskSettings.theme}
+              theme={riskSettings.theme}
             />
           )}
 
           {activeSection === 'analyst' && (
             <AIAnalystView
               selectedSymbol={selectedSymbol}
-              aiMessages={state.aiMessages}
-              onMessagesUpdated={(aiMessages) =>
-                setState((prev) => (prev ? { ...prev, aiMessages } : prev))
+              aiMessages={aiMessages}
+              account={account}
+              holdings={holdings}
+              journal={journal}
+              onAppendChatPair={(userContent, assistantContent, sym) =>
+                appendAIChatPairInFirestore(user.uid, userContent, assistantContent, sym)
               }
+              onClearChat={() => clearAIChatInFirestore(user.uid)}
             />
           )}
 
           {activeSection === 'terminal' && (
             <TradingTerminalView
-              tickers={state.tickers}
+              tickers={tickers}
               selectedSymbol={selectedSymbol}
               onSelectSymbol={setSelectedSymbol}
               account={account}
               holdings={holdings}
-              orders={state.orders}
-              riskSettings={state.riskSettings}
+              orders={orders}
+              riskSettings={riskSettings}
               onPlaceOrder={handlePlaceOrder}
               onCancelOrder={handleCancelOrder}
               onUpdateBrackets={handleUpdateBrackets}
@@ -577,14 +862,16 @@ export default function App() {
 
           {activeSection === 'strategy' && (
             <StrategyLabView
-              strategies={state.strategies}
-              botConfig={state.botConfig}
-              botLogs={state.botLogs}
+              strategies={strategies}
+              botConfig={botConfig}
+              botLogs={botLogs}
+              account={account}
+              holdings={holdings}
               onSaveStrategy={handleSaveStrategy}
               onDeleteStrategy={handleDeleteStrategy}
               onUpdateBotConfig={handleUpdateBotConfig}
               onSetBotStatus={handleSetBotStatus}
-              onBotTickNow={handleBotTickNow}
+              onBotTickNow={executeBotTick}
               onSendToBacktest={(strategyId, symbol, timeframe) => {
                 setBacktestPreset({ strategyId, symbol, timeframe });
                 setActiveSection('backtesting');
@@ -594,11 +881,11 @@ export default function App() {
 
           {activeSection === 'backtesting' && (
             <BacktestingView
-              strategies={state.strategies}
-              backtestRuns={state.backtestRuns}
+              strategies={strategies}
+              backtestRuns={backtestRuns}
               onRunBacktest={handleRunBacktest}
               initialPreset={backtestPreset}
-              theme={state.riskSettings.theme}
+              theme={riskSettings.theme}
             />
           )}
 
@@ -606,9 +893,9 @@ export default function App() {
             <PortfolioView
               account={account}
               holdings={holdings}
-              orders={state.orders}
-              equityHistory={state.equityHistory}
-              theme={state.riskSettings.theme}
+              orders={orders}
+              equityHistory={equityHistory}
+              theme={riskSettings.theme}
               onOpenInTerminal={(sym) => {
                 setSelectedSymbol(sym);
                 setActiveSection('terminal');
@@ -620,19 +907,22 @@ export default function App() {
             <RiskManagementView
               account={account}
               holdings={holdings}
-              riskSettings={state.riskSettings}
+              riskSettings={riskSettings}
               onUpdateRiskSettings={handleUpdateRiskSettings}
               onToggleHalt={handleToggleHalt}
             />
           )}
 
-          {activeSection === 'journal' && <TradeJournalView journal={state.journal} />}
+          {activeSection === 'journal' && <TradeJournalView journal={journal} />}
 
           {activeSection === 'settings' && (
             <SettingsView
-              riskSettings={state.riskSettings}
+              riskSettings={riskSettings}
+              userEmail={user.email}
+              userId={user.uid}
               onUpdateRiskSettings={handleUpdateRiskSettings}
               onResetAccount={handleResetAccount}
+              onSignOut={handleSignOut}
             />
           )}
         </main>

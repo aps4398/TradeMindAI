@@ -1,42 +1,28 @@
 # TradeMind AI — Complete AI Trading OS
 
-**TradeMind AI** is an institutional-grade cryptocurrency paper trading terminal, quantitative strategy laboratory, historical backtesting engine, portfolio manager, and risk management platform powered by live Binance public market data, SQLite persistence, and the Gemini AI Market Analyst.
+**TradeMind AI** is a production-ready cryptocurrency paper trading terminal, quantitative strategy laboratory, historical backtesting engine, portfolio manager, and risk management platform powered by live Binance public market data, Firebase Authentication, Cloud Firestore, and the Gemini AI Market Analyst.
 
-> **Simulation Notice:** All trading in TradeMind AI executes strictly in a **DEMO / PAPER TRADING** environment initialized with **$100,000.00 virtual USD**. No real-money transactions or live exchange orders are ever transmitted.
+> **Simulation Notice:** All trading in TradeMind AI executes strictly in a **DEMO / PAPER TRADING** environment initialized with **$100,000.00 virtual USD** per authenticated user. No real-money transactions or live exchange orders are ever transmitted.
 
 ---
 
 ## Core Architecture
 
 - **Frontend:** React 19, TypeScript, Tailwind CSS v4, TradingView Lightweight Charts v5, Lucide React
-- **Backend:** Express + WebSocket (`ws`) server (`server.ts`)
-- **Database:** SQLite (`better-sqlite3` with WAL mode and parameterized queries, PostgreSQL-ready relational schema)
-- **Market Data:** Binance public REST & WebSocket streams (`data-api.binance.vision` / `api.binance.com`) with automatic deterministic fallback clearly tagged `BINANCE_LIVE` vs `SIMULATED`
-- **AI Engine:** Server-side `@google/genai` SDK (`gemini-4-hydrogen`) grounded in real-time prices, technical indicators, and portfolio telemetry
+- **Authentication:** Firebase Authentication (Email/Password registration & login + Google Sign-In)
+- **Database & Security:** Cloud Firestore (named database) with strict per-user Security Rules (`firestore.rules`) isolating every user's independent `$100,000` demo ledger, holdings, orders, journal, strategies, backtests, alerts, notifications, and AI chat history
+- **Backend:** Express + WebSocket (`ws`) server (`server.ts`) with Firebase ID token verification (`firebase-admin/auth`), server-authoritative order/risk validation (`server/orderValidator.ts`), duplicate-execution idempotency (`clientOrderId`), and `express-rate-limit`
+- **Market Data:** Binance public REST & WebSocket streams (`data-api.binance.vision` / `api.binance.com`) with deterministic simulated fallback clearly labeled `BINANCE_LIVE` vs `SIMULATED`
+- **AI Engine:** Server-side `@google/genai` SDK (`gemini-4-hydrogen`) grounded in live prices, technical indicators, and portfolio telemetry
 
 ---
 
-## Modules
+## Security & Trading Guardrails
 
-1. **Overview Dashboard:** 10 core metrics ($100,000 initial capital, cash, total equity, unrealized/realized/today's P&L, return %, win rate, active positions, max drawdown), equity curve, asset allocation donut, risk exposure indicator, AI market summary, top trading opportunities, and recent trades.
-2. **Live Markets:** 9 supported crypto pairs (`BTC/USDT`, `ETH/USDT`, `SOL/USDT`, `BNB/USDT`, `XRP/USDT`, `DOGE/USDT`, `ADA/USDT`, `LINK/USDT`, `AVAX/USDT`), interactive candlestick charts (`1m` to `1w`), Volume, EMA `20/50/200`, Bollinger Bands, VWAP, RSI(14), MACD(12,26,9), support/resistance detection, and price alerts.
-3. **AI Market Analyst (Gemini):** 10-point structured market report + conversational analyst chat with portfolio-aware Q&A. Never fabricates prices or guarantees outcomes.
-4. **Trading Terminal:** Live candlestick chart, real-time order book depth, market & limit order execution, position sizing shortcuts, optional Stop-Loss / Take-Profit brackets, fee & slippage preview, two-step confirmation, open limit order cancellation, and instant position closing.
-5. **Strategy Lab & Paper Bot:** 8 built-in deterministic strategies + custom strategy builder + AI strategy validation + automated paper trading bot engine with Start/Pause/Stop controls and signal audit logs.
-6. **Backtesting Engine:** Zero-look-ahead historical simulation (next-bar open execution, conservative SL-before-TP intrabar resolution, fees & slippage), Sharpe ratio, profit factor, max drawdown, equity curve, and saved run history.
-7. **Portfolio Management:** Average-cost accounting, open holdings valuation, cost basis, allocation breakdown, and complete order execution log.
-8. **Risk Management:** Server-enforced rules (Max Risk/Trade 1%, Max Daily Loss 3%, Max Drawdown 10%, Max Position Exposure 20%, Max Simultaneous Positions 5), automatic trading halt on limit breach, and interactive Position Size & Risk/Reward calculator.
-9. **Trade Journal:** Filterable, sortable execution ledger with CSV export.
-10. **Settings:** Configurable fee & slippage rates, Dark/Light theme, trader profile, and confirmed `$100,000` Demo Account Reset.
-
----
-
-## Financial Accounting Formulas
-
-- **Account Equity** = `Available Cash + Current Market Value of Holdings`
-- **Unrealized P&L** = `Current Holding Value - Cost Basis of Open Holdings`
-- **Realized P&L** = `Gross Proceeds - Allocated Average Cost Basis - Exit Fees`
-- **Net Return (%)** = `((Current Equity - Initial Equity) / Initial Equity) × 100`
+- **Per-User Account Isolation:** Every Firestore path under `/users/{uid}/**` requires `request.auth.uid == userId` and passes strict schema + immutable-field checks.
+- **Server-Side Token Verification:** All trading (`/api/orders/execute`), backtesting (`/api/backtest`), bot evaluation (`/api/bot/evaluate`), and Gemini AI (`/api/ai/*`) routes enforce `Authorization: Bearer <firebase-id-token>`.
+- **Duplicate Order Protection:** Orders carry a unique `clientOrderId` verified against a per-user server idempotency cache plus atomic Firestore transactions.
+- **Zero Client Secrets:** `GEMINI_API_KEY` stays strictly server-side (`process.env.GEMINI_API_KEY`), never exposed in client bundles.
 
 ---
 
@@ -48,14 +34,12 @@ Copy `.env.example` to `.env` for local runs (AI Studio injects secrets automati
 GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
 APP_URL="http://localhost:3000"
 PORT=3000
-DATABASE_PATH="./data/trademind.db"
+FIREBASE_PROJECT_ID="gen-lang-client-0880323399"
 ```
-
-Never expose `GEMINI_API_KEY` in client-side code (`VITE_*`). All Gemini SDK calls execute exclusively on the Express backend.
 
 ---
 
-## Setup & Running Locally
+## Local Development & Production Build
 
 ```bash
 npm install
@@ -64,9 +48,65 @@ npm run dev
 
 Open `http://localhost:3000`.
 
-### Production Build & Start
+Verify TypeScript types and production bundle:
 
 ```bash
+npm run lint
 npm run build
 NODE_ENV=production npm start
 ```
+
+---
+
+## Firebase Console Checklist
+
+1. Open [Firebase Console](https://console.firebase.google.com/) for project `gen-lang-client-0880323399`.
+2. Go to **Authentication > Sign-in method** and ensure **Email/Password** and **Google** providers are enabled.
+3. Under **Authentication > Settings > Authorized domains**, add your deployed Google Cloud Run domain (e.g. `trademind-ai-xxxx.a.run.app`) alongside `localhost`.
+4. Security rules live in `firestore.rules` and are validated via:
+   ```bash
+   npx eslint firestore.rules
+   npx tsx firestore.rules.test.ts
+   ```
+
+---
+
+## GitHub & Google Cloud Run Deployment
+
+### 1. Push to GitHub
+
+```bash
+git init
+git add .
+git commit -m "Prepare TradeMind AI for Firebase & Cloud Run deployment"
+git branch -M main
+git remote add origin https://github.com/<your-org>/<your-repo>.git
+git push -u origin main
+```
+
+### 2. Deploy to Google Cloud Run
+
+Ensure the Google Cloud CLI (`gcloud`) is authenticated and your target project is selected:
+
+```bash
+gcloud config set project gen-lang-client-0880323399
+
+# Store GEMINI_API_KEY in Secret Manager (recommended)
+printf '%s' "YOUR_GEMINI_API_KEY" | gcloud secrets create GEMINI_API_KEY --data-file=-
+
+# Build and deploy from source using Dockerfile
+gcloud run deploy trademind-ai \
+  --source . \
+  --region us-central1 \
+  --platform managed \
+  --allow-unauthenticated \
+  --port 8080 \
+  --set-secrets GEMINI_API_KEY=GEMINI_API_KEY:latest \
+  --set-env-vars NODE_ENV=production,FIREBASE_PROJECT_ID=gen-lang-client-0880323399
+```
+
+### 3. Post-Deploy Verification
+
+- Check health endpoints: `GET https://<cloud-run-url>/healthz` and `GET https://<cloud-run-url>/api/health`
+- Add `<cloud-run-url>` (hostname only) to Firebase Console **Authentication > Settings > Authorized domains**.
+- Register two test accounts and verify each begins with an independent `$100,000.00` virtual ledger, executes simulated BTC/USDT buy/sell orders, persists across refresh/logout/login, and rejects unauthenticated `/api/orders/execute` requests (`HTTP 401`).

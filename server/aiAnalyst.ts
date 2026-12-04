@@ -1,15 +1,21 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { computeIndicatorSummary } from '../shared/indicators.ts';
 import type {
-  AIChatMessage,
+  AccountState,
+  Holding,
   StrategyConfig,
   StructuredAIAnalysis,
   Timeframe,
+  TradeJournalEntry,
   TradingPair,
 } from '../shared/types.ts';
-import { createNotification, db } from './db.ts';
 import { marketData } from './marketData.ts';
-import { getAccountSnapshot } from './riskEngine.ts';
+
+export interface PortfolioAIContext {
+  account?: Partial<AccountState>;
+  holdings?: Holding[];
+  recentTrades?: TradeJournalEntry[];
+}
 
 function getGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
@@ -36,40 +42,37 @@ function mapGeminiError(err: unknown): { status: number; message: string } {
   if (msg.includes('403') || msg.includes('PERMISSION_DENIED') || msg.includes('API_KEY_INVALID') || msg.includes('400')) {
     return {
       status: 403,
-      message: 'Gemini API key is invalid or unauthorized. Please verify GEMINI_API_KEY in Settings > Secrets.',
+      message: 'Gemini API key is invalid or unauthorized. Please verify GEMINI_API_KEY in server secrets.',
     };
   }
   if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
     return {
       status: 429,
-      message: 'Gemini API rate limit or quota exceeded. Wait briefly or upgrade your billing tier in Settings > Secrets.',
+      message: 'Gemini API rate limit or quota exceeded. Please retry shortly.',
     };
   }
   if (msg.includes('404') || msg.includes('NOT_FOUND')) {
     return {
       status: 404,
-      message: 'Requested Gemini model was unavailable. Please verify model configuration.',
+      message: 'Requested Gemini model was unavailable.',
     };
   }
-  return { status: 500, message: `AI Analyst error: ${msg}` };
+  return { status: 500, message: 'AI Analyst encountered an upstream error.' };
 }
 
-async function buildGroundedContext(focusSymbol?: TradingPair, timeframe: Timeframe = '1h'): Promise<{
+async function buildGroundedContext(
+  focusSymbol?: TradingPair,
+  timeframe: Timeframe = '1h',
+  portfolioCtx?: PortfolioAIContext
+): Promise<{
   contextText: string;
   dataSource: 'BINANCE_LIVE' | 'SIMULATED';
 }> {
   const tickers = marketData.getAllTickers();
-  const { account, holdings } = getAccountSnapshot();
-
-  const recentJournal = db
-    .prepare('SELECT symbol, side, entry_price, exit_price, quantity, realized_pnl, strategy, status, entry_date FROM trade_journal ORDER BY entry_date DESC LIMIT 10')
-    .all();
-
   const targetSym = focusSymbol || 'BTC/USDT';
   const { candles, dataSource } = await marketData.getCandles(targetSym, timeframe, 220);
   const indicators = computeIndicatorSummary(candles);
 
-  // Also grab light indicator summaries for top pairs so comparative questions work accurately
   const multiPairSummaries = await Promise.all(
     (['BTC/USDT', 'ETH/USDT', 'SOL/USDT', 'BNB/USDT'] as TradingPair[]).map(async (p) => {
       const { candles: c } = await marketData.getCandles(p, '1h', 120);
@@ -107,18 +110,9 @@ async function buildGroundedContext(focusSymbol?: TradingPair, timeframe: Timefr
     majorPairsOverview1h: multiPairSummaries,
     demoAccountPortfolio: {
       accountType: 'DEMO / PAPER TRADING ($100,000 initial)',
-      totalEquity: account.totalEquity,
-      availableCash: account.availableCash,
-      holdingsValue: account.holdingsValue,
-      unrealizedPnl: account.unrealizedPnl,
-      realizedPnl: account.realizedPnl,
-      todaysPnl: account.todaysPnl,
-      totalReturnPct: account.totalReturnPct,
-      currentDrawdownPct: account.currentDrawdownPct,
-      maxDrawdownPct: account.maxDrawdownPct,
-      tradingHalted: account.tradingHalted,
-      openPositions: holdings,
-      recentTrades: recentJournal,
+      ...(portfolioCtx?.account || {}),
+      openPositions: (portfolioCtx?.holdings || []).slice(0, 15),
+      recentTrades: (portfolioCtx?.recentTrades || []).slice(0, 10),
     },
   };
 
@@ -133,17 +127,18 @@ const SYSTEM_INSTRUCTION = `You are TradeMind AI Market Analyst, an institutiona
 STRICT RULES:
 1. NEVER invent, guess, or fabricate prices, percentages, indicator numbers, or portfolio values. ONLY cite numerical facts explicitly present in the provided JSON market and portfolio context.
 2. Clearly distinguish between live exchange data (BINANCE_LIVE) and simulated fallback data (SIMULATED) as reported in the context.
-3. NEVER present forecasts or scenarios as guaranteed outcomes. Use probabilistic, analytical language ("if price holds above...", "historical resistance near...").
+3. NEVER present forecasts or scenarios as guaranteed outcomes. Use probabilistic, analytical language.
 4. Always note key risks, invalidation levels, and limitations of technical analysis.
-5. Keep language sharp, objective, institutional, and directly actionable for a simulated trading desk.`;
+5. Keep language sharp, objective, institutional, and concise.`;
 
 export async function generateStructuredAnalysis(
   symbol: TradingPair,
-  timeframe: Timeframe = '1h'
+  timeframe: Timeframe = '1h',
+  portfolioCtx?: PortfolioAIContext
 ): Promise<StructuredAIAnalysis> {
   try {
     const ai = getGeminiClient();
-    const { contextText, dataSource } = await buildGroundedContext(symbol, timeframe);
+    const { contextText, dataSource } = await buildGroundedContext(symbol, timeframe, portfolioCtx);
 
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
@@ -154,46 +149,16 @@ export async function generateStructuredAnalysis(
         responseSchema: {
           type: Type.OBJECT,
           properties: {
-            marketTrend: {
-              type: Type.STRING,
-              description: 'Current directional trend based on price, 24h change, and EMA alignment.',
-            },
-            technicalAnalysis: {
-              type: Type.STRING,
-              description: 'Interpretation of EMA 20/50/200, RSI(14), MACD, Bollinger Bands, VWAP, and ATR.',
-            },
-            bullishScenario: {
-              type: Type.STRING,
-              description: 'Conditions, breakout levels, and upside structure required for a bullish continuation.',
-            },
-            bearishScenario: {
-              type: Type.STRING,
-              description: 'Conditions, breakdown levels, and downside risks for a bearish scenario.',
-            },
-            riskLevel: {
-              type: Type.STRING,
-              description: 'Assessed volatility and portfolio risk level (Low / Moderate / High / Extreme) with ATR justification.',
-            },
-            potentialEntryZone: {
-              type: Type.STRING,
-              description: 'Objective technical zone of interest anchored to support, VWAP, or EMA levels.',
-            },
-            stopLossConsideration: {
-              type: Type.STRING,
-              description: 'Invalidation level and ATR-based stop distance considerations.',
-            },
-            takeProfitScenarios: {
-              type: Type.STRING,
-              description: 'Scaled resistance targets and risk-to-reward framing.',
-            },
-            confidenceEstimate: {
-              type: Type.STRING,
-              description: 'Qualitative/percentage confidence estimate with explicit uncertainty framing.',
-            },
-            reasoningAndLimitations: {
-              type: Type.STRING,
-              description: 'Summary of signal confluence, data source note, and limitations (non-guaranteed educational simulation).',
-            },
+            marketTrend: { type: Type.STRING },
+            technicalAnalysis: { type: Type.STRING },
+            bullishScenario: { type: Type.STRING },
+            bearishScenario: { type: Type.STRING },
+            riskLevel: { type: Type.STRING },
+            potentialEntryZone: { type: Type.STRING },
+            stopLossConsideration: { type: Type.STRING },
+            takeProfitScenarios: { type: Type.STRING },
+            confidenceEstimate: { type: Type.STRING },
+            reasoningAndLimitations: { type: Type.STRING },
           },
           required: [
             'marketTrend',
@@ -216,22 +181,12 @@ export async function generateStructuredAnalysis(
       'symbol' | 'generatedAt' | 'dataSource'
     >;
 
-    const result: StructuredAIAnalysis = {
+    return {
       symbol,
       generatedAt: new Date().toISOString(),
       dataSource,
       ...parsed,
     };
-
-    createNotification({
-      type: 'AI_REPORT',
-      title: `AI Report Ready: ${symbol}`,
-      message: `Structured ${timeframe} technical analysis generated (${result.riskLevel}).`,
-      symbol,
-      severity: 'info',
-    });
-
-    return result;
   } catch (err) {
     const mapped = mapGeminiError(err);
     const error = new Error(mapped.message) as Error & { statusCode?: number };
@@ -242,17 +197,16 @@ export async function generateStructuredAnalysis(
 
 export async function runAnalystChat(
   userMessage: string,
-  symbol: TradingPair = 'BTC/USDT'
-): Promise<{ userMsg: AIChatMessage; assistantMsg: AIChatMessage }> {
+  symbol: TradingPair = 'BTC/USDT',
+  recentMessages: Array<{ role: string; content: string }> = [],
+  portfolioCtx?: PortfolioAIContext
+): Promise<{ replyText: string }> {
   try {
     const ai = getGeminiClient();
-    const { contextText } = await buildGroundedContext(symbol, '1h');
+    const { contextText } = await buildGroundedContext(symbol, '1h', portfolioCtx);
 
-    const historyRows = db
-      .prepare('SELECT role, content FROM ai_messages ORDER BY created_at DESC LIMIT 8')
-      .all() as Array<{ role: string; content: string }>;
-    const recentHistory = historyRows
-      .reverse()
+    const recentHistory = recentMessages
+      .slice(-8)
       .map((m) => `${m.role === 'user' ? 'Trader' : 'Analyst'}: ${m.content}`)
       .join('\n');
 
@@ -272,37 +226,7 @@ export async function runAnalystChat(
     if (!replyText) {
       throw new Error('Empty response received from Gemini API.');
     }
-
-    const nowUser = new Date().toISOString();
-    const nowBot = new Date(Date.now() + 1).toISOString();
-    const userMsg: AIChatMessage = {
-      id: `aim_${Date.now()}_u`,
-      role: 'user',
-      content: userMessage,
-      symbol,
-      createdAt: nowUser,
-    };
-    const assistantMsg: AIChatMessage = {
-      id: `aim_${Date.now()}_a`,
-      role: 'assistant',
-      content: replyText,
-      symbol,
-      createdAt: nowBot,
-    };
-
-    const insert = db.prepare(
-      'INSERT INTO ai_messages (id, role, content, symbol, created_at) VALUES (?, ?, ?, ?, ?)'
-    );
-    insert.run(userMsg.id, userMsg.role, userMsg.content, userMsg.symbol, userMsg.createdAt);
-    insert.run(
-      assistantMsg.id,
-      assistantMsg.role,
-      assistantMsg.content,
-      assistantMsg.symbol,
-      assistantMsg.createdAt
-    );
-
-    return { userMsg, assistantMsg };
+    return { replyText };
   } catch (err) {
     const mapped = mapGeminiError(err);
     const error = new Error(mapped.message) as Error & { statusCode?: number };
@@ -311,13 +235,15 @@ export async function runAnalystChat(
   }
 }
 
-export async function generateDashboardMarketBrief(): Promise<{
+export async function generateDashboardMarketBrief(
+  portfolioCtx?: PortfolioAIContext
+): Promise<{
   summary: string;
   generatedAt: string;
 }> {
   try {
     const ai = getGeminiClient();
-    const { contextText } = await buildGroundedContext('BTC/USDT', '1h');
+    const { contextText } = await buildGroundedContext('BTC/USDT', '1h', portfolioCtx);
 
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
@@ -339,13 +265,20 @@ export async function generateDashboardMarketBrief(): Promise<{
   }
 }
 
-export async function reviewStrategyWithAI(strategy: StrategyConfig): Promise<{
+export async function reviewStrategyWithAI(
+  strategy: StrategyConfig,
+  portfolioCtx?: PortfolioAIContext
+): Promise<{
   review: string;
   generatedAt: string;
 }> {
   try {
     const ai = getGeminiClient();
-    const { contextText } = await buildGroundedContext(strategy.symbol, strategy.timeframe);
+    const { contextText } = await buildGroundedContext(
+      strategy.symbol,
+      strategy.timeframe,
+      portfolioCtx
+    );
 
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',

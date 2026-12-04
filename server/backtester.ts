@@ -6,16 +6,16 @@ import type {
   Timeframe,
   TradingPair,
 } from '../shared/types.ts';
-import { db } from './db.ts';
 import { marketData } from './marketData.ts';
-import { evaluateStrategySignal, getStrategyById } from './strategyEngine.ts';
+import { evaluateStrategySignal, findBuiltinStrategy } from './strategyEngine.ts';
 
 export interface RunBacktestInput {
   symbol: TradingPair;
   timeframe: Timeframe;
   strategyId: string;
-  startDate: string; // YYYY-MM-DD
-  endDate: string;   // YYYY-MM-DD
+  strategy?: StrategyConfig;
+  startDate: string;
+  endDate: string;
   initialCapital: number;
   feePct: number;
   slippagePct: number;
@@ -24,7 +24,8 @@ export interface RunBacktestInput {
 export async function runHistoricalBacktest(
   input: RunBacktestInput
 ): Promise<BacktestResult> {
-  const strategy: StrategyConfig | null = getStrategyById(input.strategyId);
+  const strategy: StrategyConfig | null =
+    input.strategy || findBuiltinStrategy(input.strategyId);
   if (!strategy) {
     throw new Error('Selected strategy was not found.');
   }
@@ -36,8 +37,8 @@ export async function runHistoricalBacktest(
   }
 
   const initialCapital = Math.max(100, Number(input.initialCapital) || 100000);
-  const feePct = Math.max(0, Number(input.feePct));
-  const slippagePct = Math.max(0, Number(input.slippagePct));
+  const feePct = Math.max(0, Math.min(5, Number(input.feePct)));
+  const slippagePct = Math.max(0, Math.min(5, Number(input.slippagePct)));
 
   const { candles, dataSource } = await marketData.getCandles(
     input.symbol,
@@ -49,7 +50,7 @@ export async function runHistoricalBacktest(
 
   if (candles.length < 40) {
     throw new Error(
-      `Insufficient historical candles (${candles.length}) for this timeframe & date range. Try a wider date range or shorter timeframe.`
+      `Insufficient historical candles (${candles.length}) for this timeframe & date range.`
     );
   }
 
@@ -75,13 +76,11 @@ export async function runHistoricalBacktest(
     const bar = candles[i];
     const nextBar = candles[i + 1];
 
-    // 1. Check intrabar Stop-Loss / Take-Profit on current bar if holding
     if (positionQty > 0) {
       let exitTriggered = false;
       let rawExitPrice = 0;
       let exitReason = '';
 
-      // Conservative institutional rule: check stop-loss before take-profit if both could occur in same bar
       if (stopLossPrice > 0 && bar.low <= stopLossPrice) {
         exitTriggered = true;
         rawExitPrice = stopLossPrice * (1 - slippagePct / 100);
@@ -119,11 +118,9 @@ export async function runHistoricalBacktest(
       }
     }
 
-    // 2. Evaluate strategy strictly on closed candles [0..i] (zero look-ahead bias)
     const slice = candles.slice(0, i + 1);
     const evalRes = evaluateStrategySignal(strategy, slice);
 
-    // Execute any signal at NEXT bar's open (prevents look-ahead bias)
     if (positionQty === 0 && evalRes.signal === 'BUY') {
       const allocPct = Math.min(Math.max(strategy.positionSizePct, 1), 95) / 100;
       const targetSpend = cash * allocPct;
@@ -183,7 +180,6 @@ export async function runHistoricalBacktest(
     });
   }
 
-  // Close any open position on final bar close for accurate accounting
   const finalBar = candles[candles.length - 1];
   if (positionQty > 0) {
     const execPrice = finalBar.close * (1 - slippagePct / 100);
@@ -213,7 +209,8 @@ export async function runHistoricalBacktest(
   const totalReturnPct = Number((((finalEquity - initialCapital) / initialCapital) * 100).toFixed(2));
   const winningTrades = trades.filter((t) => t.pnl > 0);
   const losingTrades = trades.filter((t) => t.pnl <= 0);
-  const winRatePct = trades.length > 0 ? Number(((winningTrades.length / trades.length) * 100).toFixed(2)) : 0;
+  const winRatePct =
+    trades.length > 0 ? Number(((winningTrades.length / trades.length) * 100).toFixed(2)) : 0;
 
   const grossProfit = winningTrades.reduce((a, b) => a + b.pnl, 0);
   const grossLoss = Math.abs(losingTrades.reduce((a, b) => a + b.pnl, 0));
@@ -225,7 +222,6 @@ export async function runHistoricalBacktest(
   const avgLosingTrade =
     losingTrades.length > 0 ? Number((-grossLoss / losingTrades.length).toFixed(2)) : 0;
 
-  // Sharpe Ratio (annualized from bar returns)
   let sharpeRatio = 0;
   if (barReturns.length > 2) {
     const mean = barReturns.reduce((a, b) => a + b, 0) / barReturns.length;
@@ -246,7 +242,7 @@ export async function runHistoricalBacktest(
   const id = `bt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
   const createdAt = new Date().toISOString();
 
-  const result: BacktestResult = {
+  return {
     id,
     symbol: input.symbol,
     timeframe: input.timeframe,
@@ -267,75 +263,8 @@ export async function runHistoricalBacktest(
     avgWinningTrade,
     avgLosingTrade,
     dataSource,
-    equityCurve,
-    trades,
+    equityCurve: equityCurve.slice(-500),
+    trades: trades.slice(0, 350),
     createdAt,
   };
-
-  db.prepare(
-    `INSERT INTO backtest_runs (
-      id, symbol, timeframe, strategy_id, strategy_name, start_date, end_date,
-      initial_capital, fee_pct, slippage_pct, total_return_pct, net_profit,
-      win_rate_pct, num_trades, max_drawdown_pct, profit_factor, sharpe_ratio,
-      avg_winning_trade, avg_losing_trade, data_source, equity_curve_json, trades_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    result.id,
-    result.symbol,
-    result.timeframe,
-    result.strategyId,
-    result.strategyName,
-    result.startDate,
-    result.endDate,
-    result.initialCapital,
-    result.feePct,
-    result.slippagePct,
-    result.totalReturnPct,
-    result.netProfit,
-    result.winRatePct,
-    result.numTrades,
-    result.maxDrawdownPct,
-    result.profitFactor,
-    result.sharpeRatio,
-    result.avgWinningTrade,
-    result.avgLosingTrade,
-    result.dataSource,
-    JSON.stringify(result.equityCurve),
-    JSON.stringify(result.trades),
-    result.createdAt
-  );
-
-  return result;
-}
-
-export function listBacktestRuns(): BacktestResult[] {
-  const rows = db
-    .prepare('SELECT * FROM backtest_runs ORDER BY created_at DESC LIMIT 20')
-    .all() as Array<Record<string, unknown>>;
-
-  return rows.map((r) => ({
-    id: String(r.id),
-    symbol: String(r.symbol) as TradingPair,
-    timeframe: String(r.timeframe) as Timeframe,
-    strategyId: String(r.strategy_id),
-    strategyName: String(r.strategy_name),
-    startDate: String(r.start_date),
-    endDate: String(r.end_date),
-    initialCapital: Number(r.initial_capital),
-    feePct: Number(r.fee_pct),
-    slippagePct: Number(r.slippage_pct),
-    totalReturnPct: Number(r.total_return_pct),
-    netProfit: Number(r.net_profit),
-    winRatePct: Number(r.win_rate_pct),
-    numTrades: Number(r.num_trades),
-    maxDrawdownPct: Number(r.max_drawdown_pct),
-    profitFactor: Number(r.profit_factor),
-    sharpeRatio: Number(r.sharpe_ratio),
-    avgWinningTrade: Number(r.avg_winning_trade),
-    avgLosingTrade: Number(r.avg_losing_trade),
-    dataSource: String(r.data_source) as BacktestResult['dataSource'],
-    equityCurve: JSON.parse(String(r.equity_curve_json)) as BacktestEquityPoint[],
-    trades: JSON.parse(String(r.trades_json)) as BacktestTrade[],
-    createdAt: String(r.created_at),
-  }));
 }

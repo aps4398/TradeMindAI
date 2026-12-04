@@ -7,13 +7,13 @@ import {
   calculateRSI,
   computeIndicatorSummary,
 } from '../shared/indicators.ts';
+import { BUILTIN_STRATEGIES } from '../shared/strategies.ts';
 import {
   SUPPORTED_PAIRS,
   type Candle,
   type StrategyConfig,
   type TradingOpportunity,
 } from '../shared/types.ts';
-import { db } from './db.ts';
 import { marketData } from './marketData.ts';
 
 export interface SignalEvaluation {
@@ -22,71 +22,12 @@ export interface SignalEvaluation {
   score: number;
 }
 
-export function listStrategies(): StrategyConfig[] {
-  const rows = db
-    .prepare('SELECT * FROM strategies ORDER BY is_builtin DESC, created_at DESC')
-    .all() as Array<Record<string, unknown>>;
-
-  return rows.map((r) => ({
-    id: String(r.id),
-    name: String(r.name),
-    type: String(r.type) as StrategyConfig['type'],
-    description: String(r.description),
-    symbol: String(r.symbol) as StrategyConfig['symbol'],
-    timeframe: String(r.timeframe) as StrategyConfig['timeframe'],
-    params: JSON.parse(String(r.params_json)) as Record<string, number>,
-    entryRuleSummary: String(r.entry_rule_summary),
-    exitRuleSummary: String(r.exit_rule_summary),
-    stopLossPct: Number(r.stop_loss_pct),
-    takeProfitPct: Number(r.take_profit_pct),
-    positionSizePct: Number(r.position_size_pct),
-    isBuiltin: Number(r.is_builtin) === 1,
-    createdAt: String(r.created_at),
-  }));
+export function getBuiltinStrategies(): StrategyConfig[] {
+  return BUILTIN_STRATEGIES;
 }
 
-export function getStrategyById(id: string): StrategyConfig | null {
-  const all = listStrategies();
-  return all.find((s) => s.id === id) || null;
-}
-
-export function saveCustomStrategy(input: Omit<StrategyConfig, 'id' | 'isBuiltin' | 'createdAt'>): StrategyConfig {
-  const id = `strat_custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-  const createdAt = new Date().toISOString();
-
-  db.prepare(
-    `INSERT INTO strategies (
-      id, name, type, description, symbol, timeframe, params_json,
-      entry_rule_summary, exit_rule_summary, stop_loss_pct, take_profit_pct,
-      position_size_pct, is_builtin, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
-  ).run(
-    id,
-    input.name.trim(),
-    input.type,
-    input.description.trim(),
-    input.symbol,
-    input.timeframe,
-    JSON.stringify(input.params),
-    input.entryRuleSummary.trim(),
-    input.exitRuleSummary.trim(),
-    input.stopLossPct,
-    input.takeProfitPct,
-    input.positionSizePct,
-    createdAt
-  );
-
-  return {
-    id,
-    ...input,
-    isBuiltin: false,
-    createdAt,
-  };
-}
-
-export function deleteCustomStrategy(id: string): boolean {
-  const res = db.prepare('DELETE FROM strategies WHERE id = ? AND is_builtin = 0').run(id);
-  return res.changes > 0;
+export function findBuiltinStrategy(id: string): StrategyConfig | null {
+  return BUILTIN_STRATEGIES.find((s) => s.id === id) || null;
 }
 
 /**
@@ -113,10 +54,10 @@ export function evaluateStrategySignal(
       }
       const fast = calculateEMAArr(closes, fastP);
       const slow = calculateEMAArr(closes, slowP);
-      const fNow = fast[fast.length - 1];
-      const fPrev = fast[fast.length - 2];
-      const sNow = slow[slow.length - 1];
-      const sPrev = slow[slow.length - 2];
+      const fNow = fast[fast.length - 1] ?? null;
+      const fPrev = fast[fast.length - 2] ?? null;
+      const sNow = slow[slow.length - 1] ?? null;
+      const sPrev = slow[slow.length - 2] ?? null;
 
       if (fNow !== null && fPrev !== null && sNow !== null && sPrev !== null) {
         if (fPrev <= sPrev && fNow > sNow) {

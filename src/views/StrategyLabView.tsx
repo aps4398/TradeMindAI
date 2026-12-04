@@ -3,19 +3,24 @@ import { BrainCircuit, Pause, Play, Plus, Square, Trash2, Zap } from 'lucide-rea
 import {
   SUPPORTED_PAIRS,
   TIMEFRAMES,
+  type AccountState,
   type BotConfig,
   type BotLogEntry,
+  type Holding,
   type StrategyConfig,
   type StrategyType,
   type Timeframe,
   type TradingPair,
 } from '../../shared/types.ts';
+import { authedFetch } from '../lib/firestoreStore.ts';
 import { formatDateTime, formatPrice, formatUsd } from '../utils/format.ts';
 
 interface StrategyLabViewProps {
   strategies: StrategyConfig[];
   botConfig: BotConfig;
   botLogs: BotLogEntry[];
+  account: AccountState;
+  holdings: Holding[];
   onSaveStrategy: (payload: Omit<StrategyConfig, 'id' | 'isBuiltin' | 'createdAt'>) => Promise<void>;
   onDeleteStrategy: (id: string) => Promise<void>;
   onUpdateBotConfig: (patch: Partial<BotConfig>) => Promise<void>;
@@ -39,6 +44,8 @@ export function StrategyLabView({
   strategies,
   botConfig,
   botLogs,
+  account,
+  holdings,
   onSaveStrategy,
   onDeleteStrategy,
   onUpdateBotConfig,
@@ -114,7 +121,7 @@ export function StrategyLabView({
       takeProfitPct: Number(takeProfitPct) || 4,
       positionSizePct: Number(positionSizePct) || 10,
     });
-    setBuilderMsg('Custom strategy saved to SQLite repository.');
+    setBuilderMsg('Custom strategy saved to Cloud Firestore.');
   };
 
   const handleAiReview = async () => {
@@ -122,10 +129,12 @@ export function StrategyLabView({
     setAiReviewLoading(true);
     setAiReviewError(null);
     try {
-      const res = await fetch('/api/ai/strategy-review', {
+      const res = await authedFetch('/api/ai/strategy-review', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ strategyId: selectedStrategy.id }),
+        body: JSON.stringify({
+          strategy: selectedStrategy,
+          portfolioContext: { account, holdings },
+        }),
       });
       const data = (await res.json()) as { review?: string; error?: string };
       if (!res.ok) throw new Error(data.error || 'AI strategy audit failed.');

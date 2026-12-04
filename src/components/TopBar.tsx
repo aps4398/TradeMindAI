@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Bell, CheckCheck, Menu, Search, User } from 'lucide-react';
+import { Bell, CheckCheck, LogOut, Menu, Search, User } from 'lucide-react';
 import type {
   AppNotification,
   DataSource,
@@ -15,10 +15,12 @@ interface TopBarProps {
   dataSource: DataSource;
   notifications: AppNotification[];
   traderName: string;
+  userEmail: string | null;
   onOpenMobileNav: () => void;
   onSelectSymbolAndNavigate: (symbol: TradingPair, section?: NavSection) => void;
   onNavigate: (section: NavSection) => void;
   onMarkAllRead: () => Promise<void>;
+  onSignOut: () => Promise<void>;
 }
 
 export function TopBar({
@@ -27,10 +29,12 @@ export function TopBar({
   dataSource,
   notifications,
   traderName,
+  userEmail,
   onOpenMobileNav,
   onSelectSymbolAndNavigate,
   onNavigate,
   onMarkAllRead,
+  onSignOut,
 }: TopBarProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -127,7 +131,7 @@ export function TopBar({
       </div>
 
       {/* Right: Persistent Demo Indicator, Live Feed Status, Notifications, Profile */}
-      <div className="flex items-center gap-3 shrink-0">
+      <div className="flex items-center gap-2.5 shrink-0">
         <div className="hidden xl:flex items-center rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold tracking-wide text-amber-600 dark:text-amber-400 whitespace-nowrap">
           DEMO ACCOUNT – $100,000 VIRTUAL CAPITAL
         </div>
@@ -219,10 +223,22 @@ export function TopBar({
         <button
           type="button"
           onClick={() => onNavigate('settings')}
+          title={userEmail || traderName}
           className="flex items-center gap-2 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-[#1E2533] dark:text-slate-200 dark:hover:bg-[#161B26] whitespace-nowrap"
         >
           <User className="h-3.5 w-3.5 text-slate-400" />
-          <span className="hidden sm:inline">{traderName}</span>
+          <span className="hidden sm:inline max-w-[120px] truncate">{traderName}</span>
+        </button>
+
+        {/* Sign Out */}
+        <button
+          type="button"
+          onClick={() => void onSignOut()}
+          title="Sign out"
+          aria-label="Sign out"
+          className="flex h-9 w-9 items-center justify-center rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100 hover:text-red-500 dark:border-[#1E2533] dark:text-slate-300 dark:hover:bg-[#161B26] dark:hover:text-red-400"
+        >
+          <LogOut className="h-4 w-4" />
         </button>
       </div>
     </header>

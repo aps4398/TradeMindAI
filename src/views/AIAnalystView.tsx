@@ -3,11 +3,15 @@ import { BrainCircuit, Send, Sparkles, Trash2 } from 'lucide-react';
 import {
   SUPPORTED_PAIRS,
   TIMEFRAMES,
+  type AccountState,
   type AIChatMessage,
+  type Holding,
   type StructuredAIAnalysis,
   type Timeframe,
+  type TradeJournalEntry,
   type TradingPair,
 } from '../../shared/types.ts';
+import { authedFetch } from '../lib/firestoreStore.ts';
 import { formatDateTime } from '../utils/format.ts';
 
 const QUICK_PROMPTS = [
@@ -23,13 +27,25 @@ const QUICK_PROMPTS = [
 interface AIAnalystViewProps {
   selectedSymbol: TradingPair;
   aiMessages: AIChatMessage[];
-  onMessagesUpdated: (messages: AIChatMessage[]) => void;
+  account: AccountState;
+  holdings: Holding[];
+  journal: TradeJournalEntry[];
+  onAppendChatPair: (
+    userContent: string,
+    assistantContent: string,
+    symbol: TradingPair
+  ) => Promise<void>;
+  onClearChat: () => Promise<void>;
 }
 
 export function AIAnalystView({
   selectedSymbol,
   aiMessages,
-  onMessagesUpdated,
+  account,
+  holdings,
+  journal,
+  onAppendChatPair,
+  onClearChat,
 }: AIAnalystViewProps) {
   const [symbol, setSymbol] = useState<TradingPair>(selectedSymbol);
   const [timeframe, setTimeframe] = useState<Timeframe>('1h');
@@ -41,14 +57,19 @@ export function AIAnalystView({
   const [chatLoading, setChatLoading] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
 
+  const portfolioContext = {
+    account,
+    holdings,
+    recentTrades: journal.slice(0, 10),
+  };
+
   const handleRunStructured = async () => {
     setAnalysisLoading(true);
     setAnalysisError(null);
     try {
-      const res = await fetch('/api/ai/structured-analysis', {
+      const res = await authedFetch('/api/ai/structured-analysis', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ symbol, timeframe }),
+        body: JSON.stringify({ symbol, timeframe, portfolioContext }),
       });
       const data = (await res.json()) as { analysis?: StructuredAIAnalysis; error?: string };
       if (!res.ok) throw new Error(data.error || 'Failed to generate structured analysis.');
@@ -67,14 +88,23 @@ export function AIAnalystView({
     setChatLoading(true);
     setChatError(null);
     try {
-      const res = await fetch('/api/ai/chat', {
+      const res = await authedFetch('/api/ai/chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ message: text, symbol }),
+        body: JSON.stringify({
+          message: text,
+          symbol,
+          recentMessages: aiMessages.slice(-8).map((m) => ({
+            role: m.role,
+            content: m.content,
+          })),
+          portfolioContext,
+        }),
       });
-      const data = (await res.json()) as { aiMessages?: AIChatMessage[]; error?: string };
-      if (!res.ok) throw new Error(data.error || 'Failed to get AI Analyst reply.');
-      if (data.aiMessages) onMessagesUpdated(data.aiMessages);
+      const data = (await res.json()) as { replyText?: string; error?: string };
+      if (!res.ok || !data.replyText) {
+        throw new Error(data.error || 'Failed to get AI Analyst reply.');
+      }
+      await onAppendChatPair(text, data.replyText, symbol);
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'AI chat failed.');
     } finally {
@@ -83,8 +113,7 @@ export function AIAnalystView({
   };
 
   const handleClearChat = async () => {
-    await fetch('/api/ai/chat', { method: 'DELETE' });
-    onMessagesUpdated([]);
+    await onClearChat();
   };
 
   const structuredFields: Array<{ key: keyof StructuredAIAnalysis; label: string }> = [
