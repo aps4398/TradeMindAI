@@ -77,9 +77,34 @@ export const DIRTY_DOZEN_AUDIT_CASES = [
     name: 'Unauthenticated Access',
     verify: () => assertRuleContains('allow read, write: if false;', 'Global default-deny safety net'),
   },
+  {
+    id: 13,
+    name: 'Immutable Prediction Deletion Guard',
+    verify: () => assertRuleContains('&& incoming().status == \'EVALUATED\'', 'Predictions allow single PENDING->EVALUATED transition and forbid deletion'),
+  },
+  {
+    id: 14,
+    name: 'Expanded Order Type Allowlist',
+    verify: () => assertRuleContains("data.type == 'OCO'", 'Orders allow only vetted order types including STOP_MARKET, STOP_LIMIT, TAKE_PROFIT, OCO'),
+  },
+  {
+    id: 15,
+    name: 'Immutable Audit Log Guard',
+    verify: () => assertRuleContains('match /audit_logs/{logId}', 'Audit logs enforce owner-only append and forbid updates/deletes'),
+  },
+  {
+    id: 16,
+    name: 'Two-Way Holding Side Immutability',
+    verify: () => assertRuleContains("incoming().side == existing().side", 'Holdings prevent mutating LONG to SHORT on existing position doc'),
+  },
+  {
+    id: 17,
+    name: 'Risk Leverage Upper Bound',
+    verify: () => assertRuleContains('rs.maxLeverage >= 1 && rs.maxLeverage <= 20', 'RiskSettings maxLeverage bounded between 1x and 20x'),
+  },
 ];
 
 for (const tc of DIRTY_DOZEN_AUDIT_CASES) {
   tc.verify();
 }
-console.log(`Verified all ${DIRTY_DOZEN_AUDIT_CASES.length} Dirty Dozen Firestore security invariants.`);
+console.log(`Verified all ${DIRTY_DOZEN_AUDIT_CASES.length} Firestore security invariants.`);

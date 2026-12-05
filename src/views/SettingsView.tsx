@@ -178,7 +178,7 @@ export function SettingsView({
               Reset Demo Account ($100,000 Virtual Capital)
             </h3>
             <p className="mt-1 text-xs text-slate-500">
-              Restores virtual USD cash to $100,000.00, closes open holdings, and clears demo orders, journal history, backtests, and bot logs.
+              Restores DEMO virtual USD cash to $100,000.00, closes demo holdings, and clears demo orders and journal entries. Real broker connections and immutable audit logs are never affected.
             </p>
           </div>
           <button
@@ -199,13 +199,13 @@ export function SettingsView({
         </h3>
         <ul className="mt-2 list-disc space-y-1.5 pl-4">
           <li>
-            <strong>Market Data:</strong> Connects to Binance public REST &amp; WebSocket streams for the 9 supported pairs, automatically falling back to deterministic simulated feeds if upstream APIs are unreachable.
+            <strong>Market Data:</strong> Connects to live exchange REST &amp; WebSocket streams for the 9 supported pairs, automatically falling back to deterministic simulated feeds if upstream APIs are unreachable.
           </li>
           <li>
-            <strong>Gemini AI Analyst:</strong> Invoked strictly server-side via <code className="font-mono">GEMINI_API_KEY</code> behind Firebase ID token verification and grounded in live indicators and portfolio state.
+            <strong>Real Broker Integration:</strong> Exchange API keys are verified for withdrawal-disabled permissions, encrypted at rest server-side using AES-256-GCM, and never sent back to the browser.
           </li>
           <li>
-            <strong>Cloud Persistence &amp; Isolation:</strong> Firebase Authentication and Cloud Firestore Security Rules enforce strict per-user account isolation, server-validated $100,000 virtual balances, and duplicate-order protection.
+            <strong>Cloud Persistence &amp; Isolation:</strong> Firebase Authentication and Cloud Firestore Security Rules enforce strict per-user account isolation, server-validated $100,000 demo balances, and immutable audit trails.
           </li>
         </ul>
       </section>
@@ -221,7 +221,7 @@ export function SettingsView({
                   Confirm Demo Account Reset
                 </h4>
                 <p className="mt-1.5 text-xs leading-relaxed text-slate-500">
-                  This will wipe all simulated orders, open holdings, trade journal entries, backtest runs, and AI chat history, restoring your virtual cash balance to <strong>$100,000.00 USD</strong>.
+                  This wipes only your DEMO simulation ledger (virtual orders, open demo holdings, trade journal, and demo backtests), restoring virtual cash to <strong>$100,000.00 USD</strong>. Your real broker connections and audit history remain untouched.
                 </p>
               </div>
             </div>

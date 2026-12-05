@@ -7,12 +7,12 @@ import {
   getDocs,
   limit,
   onSnapshot,
-  orderBy,
   query,
   runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
+  where,
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
@@ -20,30 +20,53 @@ import { BUILTIN_STRATEGIES } from '../../shared/strategies.ts';
 import type {
   AccountState,
   AIChatMessage,
+  AISignalRecord,
   AppNotification,
+  AuditLogEntry,
   BacktestResult,
   BotConfig,
   BotLogEntry,
   EquityPoint,
   Holding,
+  MonteCarloResult,
+  OrderIntent,
   OrderRecord,
+  OrderType,
+  PositionSide,
   PriceAlert,
+  PricePredictionRecord,
   RiskSettings,
   StrategyConfig,
+  StrategyExperimentResult,
   TradeJournalEntry,
   TradingPair,
 } from '../../shared/types.ts';
 import type { ComputedOrderExecution } from '../../server/orderValidator.ts';
 import { auth, db, handleFirestoreError, OperationType } from './firebase.ts';
 
-export const DEFAULT_RISK_SETTINGS: RiskSettings = {
-  maxRiskPerTradePct: 2.0,
-  maxDailyLossPct: 5.0,
-  maxDrawdownPct: 15.0,
-  maxPositionExposurePct: 35.0,
-  maxSimultaneousPositions: 6,
+export const RECOMMENDED_RISK_DEFAULTS: Pick<
+  RiskSettings,
+  | 'maxRiskPerTradePct'
+  | 'maxDailyLossPct'
+  | 'maxDrawdownPct'
+  | 'maxPositionExposurePct'
+  | 'maxSimultaneousPositions'
+  | 'maxLeverage'
+  | 'defaultFeePct'
+  | 'defaultSlippagePct'
+> = {
+  maxRiskPerTradePct: 1.0,
+  maxDailyLossPct: 3.0,
+  maxDrawdownPct: 10.0,
+  maxPositionExposurePct: 20.0,
+  maxSimultaneousPositions: 5,
+  maxLeverage: 5,
   defaultFeePct: 0.1,
   defaultSlippagePct: 0.05,
+};
+
+export const DEFAULT_RISK_SETTINGS: RiskSettings = {
+  ...RECOMMENDED_RISK_DEFAULTS,
   theme: 'dark',
   traderName: 'Alex Mercer',
   priceAlertsEnabled: true,
@@ -69,8 +92,9 @@ export function makeId(prefix: string): string {
   return `${prefix}_${Date.now()}_${rand}`;
 }
 
-export function holdingDocId(symbol: TradingPair): string {
-  return symbol.replace('/', '_');
+export function holdingDocId(symbol: TradingPair, side: PositionSide = 'LONG'): string {
+  const base = symbol.replace('/', '_');
+  return side === 'SHORT' ? `${base}__SHORT` : base;
 }
 
 function toIsoString(val: unknown): string {
@@ -80,6 +104,21 @@ function toIsoString(val: unknown): string {
     return (val as { toDate: () => Date }).toDate().toISOString();
   }
   return new Date().toISOString();
+}
+
+function toMillis(val: unknown): number {
+  if (!val) return Date.now();
+  if (typeof val === 'string') {
+    const ms = Date.parse(val);
+    return Number.isFinite(ms) ? ms : Date.now();
+  }
+  if (typeof val === 'object' && val !== null && 'toMillis' in val && typeof (val as { toMillis: () => number }).toMillis === 'function') {
+    return (val as { toMillis: () => number }).toMillis();
+  }
+  if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as { toDate: () => Date }).toDate === 'function') {
+    return (val as { toDate: () => Date }).toDate().getTime();
+  }
+  return Date.now();
 }
 
 export async function authedFetch(input: string, init: RequestInit = {}): Promise<Response> {
@@ -208,6 +247,11 @@ export interface UserFirestoreCallbacks {
   onAlerts: (alerts: PriceAlert[]) => void;
   onBotLogs: (logs: BotLogEntry[]) => void;
   onAIMessages: (messages: AIChatMessage[]) => void;
+  onPredictions: (predictions: PricePredictionRecord[]) => void;
+  onSignals: (signals: AISignalRecord[]) => void;
+  onStrategyExperiments: (experiments: StrategyExperimentResult[]) => void;
+  onMonteCarloRuns: (runs: MonteCarloResult[]) => void;
+  onAuditLogs?: (logs: AuditLogEntry[]) => void;
 }
 
 export function subscribeUserTradingState(
@@ -224,13 +268,17 @@ export function subscribeUserTradingState(
       (snap) => {
         if (!snap.exists()) return;
         const d = snap.data() as Record<string, unknown>;
-        const rs = (d.riskSettings as RiskSettings) || DEFAULT_RISK_SETTINGS;
+        const rs: RiskSettings = {
+          ...DEFAULT_RISK_SETTINGS,
+          ...((d.riskSettings as Partial<RiskSettings>) || {}),
+        };
         const bc = (d.botConfig as BotConfig) || DEFAULT_BOT_CONFIG;
+        const availCash = Number(d.availableCash ?? 100000);
         const account: AccountState = {
           initialCapital: Number(d.initialCapital ?? 100000),
-          availableCash: Number(d.availableCash ?? 100000),
+          availableCash: availCash,
           holdingsValue: 0,
-          totalEquity: Number(d.availableCash ?? 100000),
+          totalEquity: availCash,
           unrealizedPnl: 0,
           realizedPnl: Number(d.realizedPnl ?? 0),
           todaysPnl: 0,
@@ -244,6 +292,11 @@ export function subscribeUserTradingState(
           peakEquity: Number(d.peakEquity ?? 100000),
           tradingHalted: Boolean(d.tradingHalted),
           haltReason: (d.haltReason as string | null) ?? null,
+          usedMargin: 0,
+          freeMargin: availCash,
+          longExposureUsd: 0,
+          shortExposureUsd: 0,
+          totalFundingPaid: 0,
           updatedAt: toIsoString(d.updatedAt),
         };
         cb.onAccount(account, rs, bc);
@@ -256,23 +309,44 @@ export function subscribeUserTradingState(
   const holdingsPath = `users/${uid}/holdings`;
   unsubs.push(
     onSnapshot(
-      collection(db, 'users', uid, 'holdings'),
+      query(collection(db, 'users', uid, 'holdings'), where('uid', '==', uid), limit(50)),
       (snap) => {
         const list: Holding[] = snap.docs.map((docSnap) => {
           const d = docSnap.data() as Record<string, unknown>;
+          const side: PositionSide =
+            d.side === 'SHORT' || docSnap.id.endsWith('__SHORT') ? 'SHORT' : 'LONG';
+          const updatedAt = toIsoString(d.updatedAt);
+          const costBasis = Number(d.costBasis);
+          const leverage = d.leverage !== undefined && d.leverage !== null ? Number(d.leverage) : 1;
+          const marginUsed = d.marginUsed !== undefined && d.marginUsed !== null ? Number(d.marginUsed) : costBasis;
           return {
             symbol: d.symbol as TradingPair,
+            side,
             quantity: Number(d.quantity),
             avgEntryPrice: Number(d.avgEntryPrice),
-            costBasis: Number(d.costBasis),
+            costBasis,
+            leverage,
+            marginUsed,
+            liquidationPrice:
+              d.liquidationPrice !== undefined && d.liquidationPrice !== null
+                ? Number(d.liquidationPrice)
+                : null,
+            realizedPnl: d.realizedPnl !== undefined && d.realizedPnl !== null ? Number(d.realizedPnl) : 0,
+            accumulatedFunding:
+              d.accumulatedFunding !== undefined && d.accumulatedFunding !== null
+                ? Number(d.accumulatedFunding)
+                : 0,
             currentPrice: Number(d.avgEntryPrice),
-            marketValue: Number(d.costBasis),
+            marketValue: costBasis,
             unrealizedPnl: 0,
             unrealizedPnlPct: 0,
             allocationPct: 0,
             stopLoss: d.stopLoss !== undefined && d.stopLoss !== null ? Number(d.stopLoss) : null,
             takeProfit: d.takeProfit !== undefined && d.takeProfit !== null ? Number(d.takeProfit) : null,
-            updatedAt: toIsoString(d.updatedAt),
+            openedAt: d.openedAt ? String(d.openedAt) : updatedAt,
+            lastFundingAt: d.lastFundingAt ? String(d.lastFundingAt) : updatedAt,
+            status: d.status === 'LIQUIDATED' ? 'LIQUIDATED' : 'OPEN',
+            updatedAt,
           };
         });
         cb.onHoldings(list);
@@ -285,31 +359,50 @@ export function subscribeUserTradingState(
   const ordersPath = `users/${uid}/orders`;
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'users', uid, 'orders'), orderBy('createdAt', 'desc'), limit(200)),
+      query(collection(db, 'users', uid, 'orders'), where('uid', '==', uid), limit(250)),
       (snap) => {
-        const list: OrderRecord[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data() as Record<string, unknown>;
-          return {
-            id: String(d.id),
-            symbol: d.symbol as TradingPair,
-            side: d.side as 'BUY' | 'SELL',
-            type: d.type as 'MARKET' | 'LIMIT',
-            status: d.status as OrderRecord['status'],
-            quantity: Number(d.quantity),
-            requestedPrice: Number(d.requestedPrice),
-            limitPrice: d.limitPrice !== undefined && d.limitPrice !== null ? Number(d.limitPrice) : null,
-            filledPrice: d.filledPrice !== undefined && d.filledPrice !== null ? Number(d.filledPrice) : null,
-            fee: Number(d.fee ?? 0),
-            slippageCost: Number(d.slippageCost ?? 0),
-            stopLoss: d.stopLoss !== undefined && d.stopLoss !== null ? Number(d.stopLoss) : null,
-            takeProfit: d.takeProfit !== undefined && d.takeProfit !== null ? Number(d.takeProfit) : null,
-            strategyName: String(d.strategyName || 'Manual Discretionary'),
-            reason: String(d.reason || ''),
-            rejectionReason: (d.rejectionReason as string | null) ?? null,
-            createdAt: toIsoString(d.createdAt),
-            filledAt: d.filledAt ? String(d.filledAt) : null,
-          };
-        });
+        const list = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            const side = d.side as 'BUY' | 'SELL';
+            const positionSide: PositionSide =
+              d.positionSide === 'SHORT' ? 'SHORT' : 'LONG';
+            return {
+              _ts: toMillis(d.createdAt),
+              item: {
+                id: String(d.id),
+                symbol: d.symbol as TradingPair,
+                side,
+                positionSide,
+                intent: d.intent ? (String(d.intent) as OrderIntent) : undefined,
+                leverage: d.leverage !== undefined && d.leverage !== null ? Number(d.leverage) : 1,
+                marginImpact: d.marginImpact !== undefined && d.marginImpact !== null ? Number(d.marginImpact) : 0,
+                fundingCost: d.fundingCost !== undefined && d.fundingCost !== null ? Number(d.fundingCost) : 0,
+                type: (d.type as OrderType) || 'MARKET',
+                status: d.status as OrderRecord['status'],
+                quantity: Number(d.quantity),
+                requestedPrice: Number(d.requestedPrice),
+                limitPrice: d.limitPrice !== undefined && d.limitPrice !== null ? Number(d.limitPrice) : null,
+                triggerPrice: d.triggerPrice !== undefined && d.triggerPrice !== null ? Number(d.triggerPrice) : null,
+                ocoTargetPrice: d.ocoTargetPrice !== undefined && d.ocoTargetPrice !== null ? Number(d.ocoTargetPrice) : null,
+                ocoStopPrice: d.ocoStopPrice !== undefined && d.ocoStopPrice !== null ? Number(d.ocoStopPrice) : null,
+                accountMode: d.accountMode === 'REAL' ? 'REAL' : 'DEMO',
+                filledPrice: d.filledPrice !== undefined && d.filledPrice !== null ? Number(d.filledPrice) : null,
+                fee: Number(d.fee ?? 0),
+                slippageCost: Number(d.slippageCost ?? 0),
+                stopLoss: d.stopLoss !== undefined && d.stopLoss !== null ? Number(d.stopLoss) : null,
+                takeProfit: d.takeProfit !== undefined && d.takeProfit !== null ? Number(d.takeProfit) : null,
+                strategyName: String(d.strategyName || 'Manual Discretionary'),
+                reason: String(d.reason || ''),
+                rejectionReason: (d.rejectionReason as string | null) ?? null,
+                createdAt: toIsoString(d.createdAt),
+                filledAt: d.filledAt ? String(d.filledAt) : null,
+              } satisfies OrderRecord,
+            };
+          })
+          .sort((a, b) => b._ts - a._ts)
+          .slice(0, 200)
+          .map((x) => x.item);
         cb.onOrders(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, ordersPath)
@@ -320,27 +413,41 @@ export function subscribeUserTradingState(
   const journalPath = `users/${uid}/journal`;
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'users', uid, 'journal'), orderBy('createdAt', 'desc'), limit(250)),
+      query(collection(db, 'users', uid, 'journal'), where('uid', '==', uid), limit(300)),
       (snap) => {
-        const list: TradeJournalEntry[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data() as Record<string, unknown>;
-          return {
-            id: String(d.id),
-            symbol: d.symbol as TradingPair,
-            side: d.side as 'BUY' | 'SELL',
-            entryPrice: Number(d.entryPrice),
-            exitPrice: d.exitPrice !== undefined && d.exitPrice !== null ? Number(d.exitPrice) : null,
-            quantity: Number(d.quantity),
-            fees: Number(d.fees ?? 0),
-            realizedPnl: Number(d.realizedPnl ?? 0),
-            entryDate: String(d.entryDate),
-            exitDate: d.exitDate ? String(d.exitDate) : null,
-            strategy: String(d.strategy || 'Manual'),
-            entryReason: String(d.entryReason || ''),
-            exitReason: d.exitReason ? String(d.exitReason) : null,
-            status: d.status as 'OPEN' | 'CLOSED',
-          };
-        });
+        const list = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            const side = d.side as 'BUY' | 'SELL';
+            const positionSide: PositionSide =
+              d.positionSide === 'SHORT' ? 'SHORT' : 'LONG';
+            return {
+              _ts: toMillis(d.createdAt),
+              item: {
+                id: String(d.id),
+                symbol: d.symbol as TradingPair,
+                side,
+                positionSide,
+                intent: d.intent ? (String(d.intent) as OrderIntent) : undefined,
+                leverage: d.leverage !== undefined && d.leverage !== null ? Number(d.leverage) : 1,
+                fundingCost: d.fundingCost !== undefined && d.fundingCost !== null ? Number(d.fundingCost) : 0,
+                entryPrice: Number(d.entryPrice),
+                exitPrice: d.exitPrice !== undefined && d.exitPrice !== null ? Number(d.exitPrice) : null,
+                quantity: Number(d.quantity),
+                fees: Number(d.fees ?? 0),
+                realizedPnl: Number(d.realizedPnl ?? 0),
+                entryDate: String(d.entryDate),
+                exitDate: d.exitDate ? String(d.exitDate) : null,
+                strategy: String(d.strategy || 'Manual'),
+                entryReason: String(d.entryReason || ''),
+                exitReason: d.exitReason ? String(d.exitReason) : null,
+                status: d.status as 'OPEN' | 'CLOSED',
+              } satisfies TradeJournalEntry,
+            };
+          })
+          .sort((a, b) => b._ts - a._ts)
+          .slice(0, 250)
+          .map((x) => x.item);
         cb.onJournal(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, journalPath)
@@ -351,19 +458,26 @@ export function subscribeUserTradingState(
   const equityPath = `users/${uid}/equity`;
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'users', uid, 'equity'), orderBy('createdAt', 'asc'), limit(400)),
+      query(collection(db, 'users', uid, 'equity'), where('uid', '==', uid), limit(450)),
       (snap) => {
-        const list: EquityPoint[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data() as Record<string, unknown>;
-          return {
-            timestamp: String(d.timestamp),
-            equity: Number(d.equity),
-            cash: Number(d.cash),
-            holdingsValue: Number(d.holdingsValue),
-            unrealizedPnl: Number(d.unrealizedPnl),
-            realizedPnl: Number(d.realizedPnl),
-          };
-        });
+        const list = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            return {
+              _ts: toMillis(d.createdAt ?? d.timestamp),
+              item: {
+                timestamp: String(d.timestamp),
+                equity: Number(d.equity),
+                cash: Number(d.cash),
+                holdingsValue: Number(d.holdingsValue),
+                unrealizedPnl: Number(d.unrealizedPnl),
+                realizedPnl: Number(d.realizedPnl),
+              } satisfies EquityPoint,
+            };
+          })
+          .sort((a, b) => a._ts - b._ts)
+          .slice(-400)
+          .map((x) => x.item);
         cb.onEquity(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, equityPath)
@@ -374,27 +488,33 @@ export function subscribeUserTradingState(
   const strategiesPath = `users/${uid}/strategies`;
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'users', uid, 'strategies'), orderBy('createdAt', 'desc'), limit(60)),
+      query(collection(db, 'users', uid, 'strategies'), where('uid', '==', uid), limit(60)),
       (snap) => {
-        const custom: StrategyConfig[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data() as Record<string, unknown>;
-          return {
-            id: String(d.id),
-            name: String(d.name),
-            type: d.type as StrategyConfig['type'],
-            description: String(d.description),
-            symbol: d.symbol as TradingPair,
-            timeframe: d.timeframe as StrategyConfig['timeframe'],
-            params: (d.params as Record<string, number>) || {},
-            entryRuleSummary: String(d.entryRuleSummary),
-            exitRuleSummary: String(d.exitRuleSummary),
-            stopLossPct: Number(d.stopLossPct),
-            takeProfitPct: Number(d.takeProfitPct),
-            positionSizePct: Number(d.positionSizePct),
-            isBuiltin: false,
-            createdAt: toIsoString(d.createdAt),
-          };
-        });
+        const custom = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            return {
+              _ts: toMillis(d.createdAt),
+              item: {
+                id: String(d.id),
+                name: String(d.name),
+                type: d.type as StrategyConfig['type'],
+                description: String(d.description),
+                symbol: d.symbol as TradingPair,
+                timeframe: d.timeframe as StrategyConfig['timeframe'],
+                params: (d.params as Record<string, number>) || {},
+                entryRuleSummary: String(d.entryRuleSummary),
+                exitRuleSummary: String(d.exitRuleSummary),
+                stopLossPct: Number(d.stopLossPct),
+                takeProfitPct: Number(d.takeProfitPct),
+                positionSizePct: Number(d.positionSizePct),
+                isBuiltin: false,
+                createdAt: toIsoString(d.createdAt),
+              } satisfies StrategyConfig,
+            };
+          })
+          .sort((a, b) => b._ts - a._ts)
+          .map((x) => x.item);
         cb.onCustomStrategies([...BUILTIN_STRATEGIES, ...custom]);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, strategiesPath)
@@ -405,36 +525,43 @@ export function subscribeUserTradingState(
   const backtestsPath = `users/${uid}/backtests`;
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'users', uid, 'backtests'), orderBy('createdAt', 'desc'), limit(25)),
+      query(collection(db, 'users', uid, 'backtests'), where('uid', '==', uid), limit(30)),
       (snap) => {
-        const runs: BacktestResult[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data() as Record<string, unknown>;
-          return {
-            id: String(d.id),
-            symbol: d.symbol as TradingPair,
-            timeframe: d.timeframe as BacktestResult['timeframe'],
-            strategyId: String(d.strategyId),
-            strategyName: String(d.strategyName),
-            startDate: String(d.startDate),
-            endDate: String(d.endDate),
-            initialCapital: Number(d.initialCapital),
-            feePct: Number(d.feePct),
-            slippagePct: Number(d.slippagePct),
-            totalReturnPct: Number(d.totalReturnPct),
-            netProfit: Number(d.netProfit),
-            winRatePct: Number(d.winRatePct),
-            numTrades: Number(d.numTrades),
-            maxDrawdownPct: Number(d.maxDrawdownPct),
-            profitFactor: Number(d.profitFactor),
-            sharpeRatio: Number(d.sharpeRatio),
-            avgWinningTrade: Number(d.avgWinningTrade),
-            avgLosingTrade: Number(d.avgLosingTrade),
-            dataSource: d.dataSource as BacktestResult['dataSource'],
-            equityCurve: (d.equityCurve as BacktestResult['equityCurve']) || [],
-            trades: (d.trades as BacktestResult['trades']) || [],
-            createdAt: toIsoString(d.createdAt),
-          };
-        });
+        const runs = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            return {
+              _ts: toMillis(d.createdAt),
+              item: {
+                id: String(d.id),
+                symbol: d.symbol as TradingPair,
+                timeframe: d.timeframe as BacktestResult['timeframe'],
+                strategyId: String(d.strategyId),
+                strategyName: String(d.strategyName),
+                startDate: String(d.startDate),
+                endDate: String(d.endDate),
+                initialCapital: Number(d.initialCapital),
+                feePct: Number(d.feePct),
+                slippagePct: Number(d.slippagePct),
+                totalReturnPct: Number(d.totalReturnPct),
+                netProfit: Number(d.netProfit),
+                winRatePct: Number(d.winRatePct),
+                numTrades: Number(d.numTrades),
+                maxDrawdownPct: Number(d.maxDrawdownPct),
+                profitFactor: Number(d.profitFactor),
+                sharpeRatio: Number(d.sharpeRatio),
+                avgWinningTrade: Number(d.avgWinningTrade),
+                avgLosingTrade: Number(d.avgLosingTrade),
+                dataSource: d.dataSource as BacktestResult['dataSource'],
+                equityCurve: (d.equityCurve as BacktestResult['equityCurve']) || [],
+                trades: (d.trades as BacktestResult['trades']) || [],
+                createdAt: toIsoString(d.createdAt),
+              } satisfies BacktestResult,
+            };
+          })
+          .sort((a, b) => b._ts - a._ts)
+          .slice(0, 25)
+          .map((x) => x.item);
         cb.onBacktests(runs);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, backtestsPath)
@@ -445,21 +572,28 @@ export function subscribeUserTradingState(
   const notifPath = `users/${uid}/notifications`;
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'users', uid, 'notifications'), orderBy('createdAt', 'desc'), limit(60)),
+      query(collection(db, 'users', uid, 'notifications'), where('uid', '==', uid), limit(80)),
       (snap) => {
-        const list: AppNotification[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data() as Record<string, unknown>;
-          return {
-            id: String(d.id),
-            type: d.type as AppNotification['type'],
-            title: String(d.title),
-            message: String(d.message),
-            symbol: (d.symbol as string | null) ?? null,
-            severity: d.severity as AppNotification['severity'],
-            isRead: Boolean(d.isRead),
-            createdAt: toIsoString(d.createdAt),
-          };
-        });
+        const list = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            return {
+              _ts: toMillis(d.createdAt),
+              item: {
+                id: String(d.id),
+                type: d.type as AppNotification['type'],
+                title: String(d.title),
+                message: String(d.message),
+                symbol: (d.symbol as string | null) ?? null,
+                severity: d.severity as AppNotification['severity'],
+                isRead: Boolean(d.isRead),
+                createdAt: toIsoString(d.createdAt),
+              } satisfies AppNotification,
+            };
+          })
+          .sort((a, b) => b._ts - a._ts)
+          .slice(0, 60)
+          .map((x) => x.item);
         cb.onNotifications(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, notifPath)
@@ -470,19 +604,26 @@ export function subscribeUserTradingState(
   const alertsPath = `users/${uid}/alerts`;
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'users', uid, 'alerts'), orderBy('createdAt', 'desc'), limit(50)),
+      query(collection(db, 'users', uid, 'alerts'), where('uid', '==', uid), limit(60)),
       (snap) => {
-        const list: PriceAlert[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data() as Record<string, unknown>;
-          return {
-            id: String(d.id),
-            symbol: d.symbol as TradingPair,
-            condition: d.condition as 'ABOVE' | 'BELOW',
-            targetPrice: Number(d.targetPrice),
-            triggered: Boolean(d.triggered),
-            createdAt: toIsoString(d.createdAt),
-          };
-        });
+        const list = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            return {
+              _ts: toMillis(d.createdAt),
+              item: {
+                id: String(d.id),
+                symbol: d.symbol as TradingPair,
+                condition: d.condition as 'ABOVE' | 'BELOW',
+                targetPrice: Number(d.targetPrice),
+                triggered: Boolean(d.triggered),
+                createdAt: toIsoString(d.createdAt),
+              } satisfies PriceAlert,
+            };
+          })
+          .sort((a, b) => b._ts - a._ts)
+          .slice(0, 50)
+          .map((x) => x.item);
         cb.onAlerts(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, alertsPath)
@@ -493,21 +634,28 @@ export function subscribeUserTradingState(
   const botLogsPath = `users/${uid}/bot_logs`;
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'users', uid, 'bot_logs'), orderBy('createdAt', 'desc'), limit(100)),
+      query(collection(db, 'users', uid, 'bot_logs'), where('uid', '==', uid), limit(120)),
       (snap) => {
-        const list: BotLogEntry[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data() as Record<string, unknown>;
-          return {
-            id: String(d.id),
-            timestamp: String(d.timestamp),
-            symbol: d.symbol as TradingPair,
-            signal: d.signal as 'BUY' | 'SELL' | 'HOLD',
-            price: Number(d.price),
-            reason: String(d.reason),
-            actionTaken: String(d.actionTaken),
-            orderId: (d.orderId as string | null) ?? null,
-          };
-        });
+        const list = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            return {
+              _ts: toMillis(d.createdAt ?? d.timestamp),
+              item: {
+                id: String(d.id),
+                timestamp: String(d.timestamp),
+                symbol: d.symbol as TradingPair,
+                signal: d.signal as 'BUY' | 'SELL' | 'HOLD',
+                price: Number(d.price),
+                reason: String(d.reason),
+                actionTaken: String(d.actionTaken),
+                orderId: (d.orderId as string | null) ?? null,
+              } satisfies BotLogEntry,
+            };
+          })
+          .sort((a, b) => b._ts - a._ts)
+          .slice(0, 100)
+          .map((x) => x.item);
         cb.onBotLogs(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, botLogsPath)
@@ -518,21 +666,272 @@ export function subscribeUserTradingState(
   const aiMsgPath = `users/${uid}/ai_messages`;
   unsubs.push(
     onSnapshot(
-      query(collection(db, 'users', uid, 'ai_messages'), orderBy('createdAt', 'asc'), limit(60)),
+      query(collection(db, 'users', uid, 'ai_messages'), where('uid', '==', uid), limit(80)),
       (snap) => {
-        const list: AIChatMessage[] = snap.docs.map((docSnap) => {
-          const d = docSnap.data() as Record<string, unknown>;
-          return {
-            id: String(d.id),
-            role: d.role as 'user' | 'assistant',
-            content: String(d.content),
-            symbol: (d.symbol as string | null) ?? null,
-            createdAt: toIsoString(d.createdAt),
-          };
-        });
+        const list = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            return {
+              _ts: toMillis(d.createdAt),
+              item: {
+                id: String(d.id),
+                role: d.role as 'user' | 'assistant',
+                content: String(d.content),
+                symbol: (d.symbol as string | null) ?? null,
+                createdAt: toIsoString(d.createdAt),
+              } satisfies AIChatMessage,
+            };
+          })
+          .sort((a, b) => a._ts - b._ts)
+          .slice(-60)
+          .map((x) => x.item);
         cb.onAIMessages(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, aiMsgPath)
+    )
+  );
+
+  // 12. ML Predictions (Immutable Audit Ledger)
+  const predsPath = `users/${uid}/predictions`;
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'users', uid, 'predictions'), where('uid', '==', uid), limit(150)),
+      (snap) => {
+        const list = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            return {
+              _ts: toMillis(d.createdAt ?? d.forecastTimestamp),
+              item: {
+                id: String(d.id),
+                uid: String(d.uid),
+                symbol: d.symbol as TradingPair,
+                horizon: d.horizon as PricePredictionRecord['horizon'],
+                horizonSeconds: Number(d.horizonSeconds),
+                modelId: d.modelId as PricePredictionRecord['modelId'],
+                modelVersion: String(d.modelVersion),
+                seed: Number(d.seed),
+                dataSource: d.dataSource as PricePredictionRecord['dataSource'],
+                marketRegime: d.marketRegime as PricePredictionRecord['marketRegime'],
+                currentPrice: Number(d.currentPrice),
+                forecastPrice: Number(d.forecastPrice),
+                forecastLow: Number(d.forecastLow),
+                forecastHigh: Number(d.forecastHigh),
+                expectedChangePct: Number(d.expectedChangePct),
+                bullishProb: Number(d.bullishProb),
+                bearishProb: Number(d.bearishProb),
+                neutralProb: Number(d.neutralProb),
+                modelUncertaintyPct: Number(d.modelUncertaintyPct),
+                volatilityAnnualizedPct: Number(d.volatilityAnnualizedPct),
+                forecastTimestamp: String(d.forecastTimestamp),
+                expiresAt: String(d.expiresAt),
+                status: d.status as 'PENDING' | 'EVALUATED',
+                actualPrice: d.actualPrice !== undefined && d.actualPrice !== null ? Number(d.actualPrice) : null,
+                actualChangePct: d.actualChangePct !== undefined && d.actualChangePct !== null ? Number(d.actualChangePct) : null,
+                absErrorUsd: d.absErrorUsd !== undefined && d.absErrorUsd !== null ? Number(d.absErrorUsd) : null,
+                pctError: d.pctError !== undefined && d.pctError !== null ? Number(d.pctError) : null,
+                directionCorrect: typeof d.directionCorrect === 'boolean' ? d.directionCorrect : null,
+                withinInterval: typeof d.withinInterval === 'boolean' ? d.withinInterval : null,
+                brierScore: d.brierScore !== undefined && d.brierScore !== null ? Number(d.brierScore) : null,
+                evaluatedAt: d.evaluatedAt ? String(d.evaluatedAt) : null,
+                modelBreakdown: (d.modelBreakdown as PricePredictionRecord['modelBreakdown']) || [],
+                forecastPath: (d.forecastPath as PricePredictionRecord['forecastPath']) || [],
+              } satisfies PricePredictionRecord,
+            };
+          })
+          .sort((a, b) => b._ts - a._ts)
+          .slice(0, 120)
+          .map((x) => x.item);
+        cb.onPredictions(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, predsPath)
+    )
+  );
+
+  // 13. AI Signals
+  const sigPath = `users/${uid}/signals`;
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'users', uid, 'signals'), where('uid', '==', uid), limit(100)),
+      (snap) => {
+        const list = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            return {
+              _ts: toMillis(d.createdAt ?? d.generatedAt),
+              item: {
+                id: String(d.id),
+                uid: String(d.uid),
+                symbol: d.symbol as TradingPair,
+                horizon: d.horizon as AISignalRecord['horizon'],
+                tier: d.tier as AISignalRecord['tier'],
+                direction: d.direction as AISignalRecord['direction'],
+                opportunityType: d.opportunityType
+                  ? (String(d.opportunityType) as AISignalRecord['opportunityType'])
+                  : d.direction === 'BUY'
+                    ? 'LONG_OPPORTUNITY'
+                    : d.direction === 'SELL'
+                      ? 'SHORT_OPPORTUNITY'
+                      : 'WAIT_NEUTRAL',
+                currentPrice: Number(d.currentPrice),
+                forecastRangeLow: Number(d.forecastRangeLow),
+                forecastRangeHigh: Number(d.forecastRangeHigh),
+                expectedChangePct: Number(d.expectedChangePct),
+                entryZoneLow: d.entryZoneLow !== undefined && d.entryZoneLow !== null ? Number(d.entryZoneLow) : undefined,
+                entryZoneHigh: d.entryZoneHigh !== undefined && d.entryZoneHigh !== null ? Number(d.entryZoneHigh) : undefined,
+                invalidationPrice: d.invalidationPrice !== undefined && d.invalidationPrice !== null ? Number(d.invalidationPrice) : undefined,
+                stopLossPrice: Number(d.stopLossPrice),
+                takeProfit1Price: Number(d.takeProfit1Price),
+                takeProfit2Price: Number(d.takeProfit2Price),
+                riskRewardRatio: Number(d.riskRewardRatio),
+                riskLevel: d.riskLevel as AISignalRecord['riskLevel'],
+                calibratedConfidencePct: Number(d.calibratedConfidencePct),
+                modelVersion: String(d.modelVersion),
+                supportingEvidence: (d.supportingEvidence as string[]) || [],
+                conflictingEvidence: (d.conflictingEvidence as string[]) || [],
+                technicalScore: Number(d.technicalScore),
+                mlBullishProb: Number(d.mlBullishProb),
+                sentimentScore: Number(d.sentimentScore),
+                trendDirection: d.trendDirection ? String(d.trendDirection) : undefined,
+                momentumSummary: d.momentumSummary ? String(d.momentumSummary) : undefined,
+                volumeConfirmation: d.volumeConfirmation ? String(d.volumeConfirmation) : undefined,
+                volatilitySummary: d.volatilitySummary ? String(d.volatilitySummary) : undefined,
+                uncertaintyPct: d.uncertaintyPct !== undefined && d.uncertaintyPct !== null ? Number(d.uncertaintyPct) : undefined,
+                supportLevel: d.supportLevel !== undefined && d.supportLevel !== null ? Number(d.supportLevel) : undefined,
+                resistanceLevel: d.resistanceLevel !== undefined && d.resistanceLevel !== null ? Number(d.resistanceLevel) : undefined,
+                expiresAt: d.expiresAt ? String(d.expiresAt) : undefined,
+                paperExecutionStatus: d.paperExecutionStatus as AISignalRecord['paperExecutionStatus'],
+                executedOrderId: d.executedOrderId ? String(d.executedOrderId) : null,
+                generatedAt: String(d.generatedAt),
+              } satisfies AISignalRecord,
+            };
+          })
+          .sort((a, b) => b._ts - a._ts)
+          .slice(0, 80)
+          .map((x) => x.item);
+        cb.onSignals(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, sigPath)
+    )
+  );
+
+  // 14. Strategy Experiments
+  const expPath = `users/${uid}/strategy_experiments`;
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'users', uid, 'strategy_experiments'), where('uid', '==', uid), limit(30)),
+      (snap) => {
+        const list = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            return {
+              _ts: toMillis(d.createdAt),
+              item: {
+                id: String(d.id),
+                uid: String(d.uid),
+                symbol: d.symbol as TradingPair,
+                timeframe: d.timeframe as StrategyExperimentResult['timeframe'],
+                strategyType: d.strategyType as StrategyExperimentResult['strategyType'],
+                objective: d.objective as StrategyExperimentResult['objective'],
+                trainSplitPct: Number(d.trainSplitPct),
+                walkForwardFolds: Number(d.walkForwardFolds),
+                feePct: Number(d.feePct),
+                slippagePct: Number(d.slippagePct),
+                candidatesEvaluated: Number(d.candidatesEvaluated),
+                dataSource: d.dataSource as StrategyExperimentResult['dataSource'],
+                bestCandidate: d.bestCandidate as StrategyExperimentResult['bestCandidate'],
+                topCandidates: (d.topCandidates as StrategyExperimentResult['topCandidates']) || [],
+                overfittingWarning: d.overfittingWarning ? String(d.overfittingWarning) : null,
+                createdAt: toIsoString(d.createdAt),
+              } satisfies StrategyExperimentResult,
+            };
+          })
+          .sort((a, b) => b._ts - a._ts)
+          .slice(0, 20)
+          .map((x) => x.item);
+        cb.onStrategyExperiments(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, expPath)
+    )
+  );
+
+  // 15. Monte Carlo Runs
+  const mcPath = `users/${uid}/monte_carlo_runs`;
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'users', uid, 'monte_carlo_runs'), where('uid', '==', uid), limit(30)),
+      (snap) => {
+        const list = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            const encoded = (d.samplePathsEncoded as Array<{ points: number[] }>) || [];
+            return {
+              _ts: toMillis(d.createdAt),
+              item: {
+                id: String(d.id),
+                uid: String(d.uid),
+                symbol: d.symbol as MonteCarloResult['symbol'],
+                startingCapital: Number(d.startingCapital),
+                numSimulations: Number(d.numSimulations),
+                horizonDays: Number(d.horizonDays),
+                seed: Number(d.seed),
+                annualizedDriftPct: Number(d.annualizedDriftPct),
+                annualizedVolPct: Number(d.annualizedVolPct),
+                medianFinalValue: Number(d.medianFinalValue),
+                meanFinalValue: Number(d.meanFinalValue),
+                p5FinalValue: Number(d.p5FinalValue),
+                p25FinalValue: Number(d.p25FinalValue),
+                p75FinalValue: Number(d.p75FinalValue),
+                p95FinalValue: Number(d.p95FinalValue),
+                medianMaxDrawdownPct: Number(d.medianMaxDrawdownPct),
+                p95MaxDrawdownPct: Number(d.p95MaxDrawdownPct),
+                probabilityOfLossPct: Number(d.probabilityOfLossPct),
+                expectedShortfall95Usd: Number(d.expectedShortfall95Usd),
+                samplePaths: encoded.map((e) => e.points || []),
+                returnHistogram: (d.returnHistogram as MonteCarloResult['returnHistogram']) || [],
+                disclaimer: String(d.disclaimer),
+                createdAt: toIsoString(d.createdAt),
+              } satisfies MonteCarloResult,
+            };
+          })
+          .sort((a, b) => b._ts - a._ts)
+          .slice(0, 20)
+          .map((x) => x.item);
+        cb.onMonteCarloRuns(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, mcPath)
+    )
+  );
+
+  // 16. Immutable Audit Logs
+  const auditPath = `users/${uid}/audit_logs`;
+  unsubs.push(
+    onSnapshot(
+      query(collection(db, 'users', uid, 'audit_logs'), where('uid', '==', uid), limit(120)),
+      (snap) => {
+        const list = snap.docs
+          .map((docSnap) => {
+            const d = docSnap.data() as Record<string, unknown>;
+            return {
+              _ts: toMillis(d.createdAt),
+              item: {
+                id: String(d.id),
+                uid: String(d.uid),
+                mode: d.mode === 'REAL' ? 'REAL' : 'DEMO',
+                eventType: String(d.eventType) as AuditLogEntry['eventType'],
+                symbol: d.symbol ? String(d.symbol) : null,
+                summary: String(d.summary || ''),
+                details: String(d.details || ''),
+                createdAt: toIsoString(d.createdAt),
+              } satisfies AuditLogEntry,
+            };
+          })
+          .sort((a, b) => b._ts - a._ts)
+          .slice(0, 100)
+          .map((x) => x.item);
+        cb.onAuditLogs?.(list);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, auditPath)
     )
   );
 
@@ -553,13 +952,20 @@ export async function executeTradeViaServerAndFirestore(params: {
   payload: {
     symbol: TradingPair;
     side: 'BUY' | 'SELL';
-    type: 'MARKET' | 'LIMIT';
+    positionSide?: PositionSide;
+    intent?: OrderIntent;
+    leverage?: number;
+    type: OrderType;
     quantity: number;
     limitPrice?: number | null;
+    triggerPrice?: number | null;
+    ocoTargetPrice?: number | null;
+    ocoStopPrice?: number | null;
     stopLoss?: number | null;
     takeProfit?: number | null;
     strategyName?: string;
     reason?: string;
+    isLiquidation?: boolean;
   };
   existingPendingOrderId?: string;
   clientOrderId?: string;
@@ -577,13 +983,20 @@ export async function executeTradeViaServerAndFirestore(params: {
       clientOrderId,
       symbol: params.payload.symbol,
       side: params.payload.side,
+      positionSide: params.payload.positionSide,
+      intent: params.payload.intent,
+      leverage: params.payload.leverage,
       type: params.payload.type,
       quantity: params.payload.quantity,
       limitPrice: params.payload.limitPrice ?? null,
+      triggerPrice: params.payload.triggerPrice ?? null,
+      ocoTargetPrice: params.payload.ocoTargetPrice ?? null,
+      ocoStopPrice: params.payload.ocoStopPrice ?? null,
       stopLoss: params.payload.stopLoss ?? null,
       takeProfit: params.payload.takeProfit ?? null,
       strategyName: params.payload.strategyName || 'Manual Discretionary',
-      reason: params.payload.reason || `${params.payload.type} ${params.payload.side} order`,
+      reason: params.payload.reason || `${params.payload.type} ${params.payload.intent || params.payload.side} order`,
+      isLiquidation: Boolean(params.payload.isLiquidation),
       accountSnapshot: {
         availableCash: params.account.availableCash,
         realizedPnl: params.account.realizedPnl,
@@ -592,14 +1005,24 @@ export async function executeTradeViaServerAndFirestore(params: {
         maxDrawdownPct: params.account.maxDrawdownPct,
         tradingHalted: params.account.tradingHalted,
         haltReason: params.account.haltReason,
+        totalFundingPaid: params.account.totalFundingPaid || 0,
       },
       holdings: params.holdings.map((h) => ({
         symbol: h.symbol,
+        side: h.side || 'LONG',
         quantity: h.quantity,
         avgEntryPrice: h.avgEntryPrice,
         costBasis: h.costBasis,
+        leverage: h.leverage || 1,
+        marginUsed: h.marginUsed,
+        liquidationPrice: h.liquidationPrice ?? null,
+        realizedPnl: h.realizedPnl || 0,
+        accumulatedFunding: h.accumulatedFunding || 0,
         stopLoss: h.stopLoss,
         takeProfit: h.takeProfit,
+        openedAt: h.openedAt,
+        lastFundingAt: h.lastFundingAt,
+        status: h.status || 'OPEN',
       })),
       riskSettings: params.riskSettings,
     }),
@@ -622,11 +1045,16 @@ export async function executeTradeViaServerAndFirestore(params: {
   const userRef = doc(db, 'users', params.uid);
   const today = new Date().toISOString().slice(0, 10);
 
-  // Identify open journal entries to settle if this is a SELL
+  // Identify open journal entries matching both symbol and positionSide when settling a close
   const matchingOpenEntries =
-    exec.journalMutation?.action === 'SETTLE_SELL'
+    exec.journalMutation?.action === 'SETTLE_CLOSE'
       ? params.journal
-          .filter((j) => j.symbol === exec.order.symbol && j.status === 'OPEN')
+          .filter(
+            (j) =>
+              j.symbol === exec.order.symbol &&
+              (j.positionSide || 'LONG') === exec.journalMutation!.positionSide &&
+              j.status === 'OPEN'
+          )
           .sort((a, b) => a.entryDate.localeCompare(b.entryDate))
       : [];
 
@@ -657,6 +1085,8 @@ export async function executeTradeViaServerAndFirestore(params: {
           filledPrice: exec.order.filledPrice,
           fee: exec.order.fee,
           slippageCost: exec.order.slippageCost,
+          marginImpact: exec.order.marginImpact ?? 0,
+          fundingCost: exec.order.fundingCost ?? 0,
           rejectionReason: exec.order.rejectionReason,
           filledAt: exec.order.filledAt,
         });
@@ -668,11 +1098,20 @@ export async function executeTradeViaServerAndFirestore(params: {
           clientOrderId,
           symbol: exec.order.symbol,
           side: exec.order.side,
+          positionSide: exec.order.positionSide ?? 'LONG',
+          intent: exec.order.intent ?? null,
+          leverage: exec.order.leverage ?? 1,
+          marginImpact: exec.order.marginImpact ?? 0,
+          fundingCost: exec.order.fundingCost ?? 0,
           type: exec.order.type,
           status: exec.order.status,
           quantity: exec.order.quantity,
           requestedPrice: exec.order.requestedPrice,
           limitPrice: exec.order.limitPrice,
+          triggerPrice: exec.order.triggerPrice ?? null,
+          ocoTargetPrice: exec.order.ocoTargetPrice ?? null,
+          ocoStopPrice: exec.order.ocoStopPrice ?? null,
+          accountMode: 'DEMO',
           filledPrice: exec.order.filledPrice,
           fee: exec.order.fee,
           slippageCost: exec.order.slippageCost,
@@ -699,20 +1138,35 @@ export async function executeTradeViaServerAndFirestore(params: {
         updatedAt: serverTimestamp(),
       });
 
-      // 4. Holding mutation
+      // 4. Holding mutation (segregated by symbol + positionSide)
       if (exec.holdingMutation) {
-        const hRef = doc(db, 'users', params.uid, 'holdings', holdingDocId(exec.holdingMutation.symbol));
+        const hRef = doc(
+          db,
+          'users',
+          params.uid,
+          'holdings',
+          holdingDocId(exec.holdingMutation.symbol, exec.holdingMutation.side)
+        );
         if (exec.holdingMutation.action === 'DELETE') {
           tx.delete(hRef);
         } else {
           tx.set(hRef, {
             uid: params.uid,
             symbol: exec.holdingMutation.symbol,
+            side: exec.holdingMutation.side,
             quantity: exec.holdingMutation.quantity,
             avgEntryPrice: exec.holdingMutation.avgEntryPrice,
             costBasis: exec.holdingMutation.costBasis,
+            leverage: exec.holdingMutation.leverage,
+            marginUsed: exec.holdingMutation.marginUsed,
+            liquidationPrice: exec.holdingMutation.liquidationPrice,
+            realizedPnl: exec.holdingMutation.realizedPnl,
+            accumulatedFunding: exec.holdingMutation.accumulatedFunding,
             stopLoss: exec.holdingMutation.stopLoss,
             takeProfit: exec.holdingMutation.takeProfit,
+            openedAt: exec.holdingMutation.openedAt,
+            lastFundingAt: exec.holdingMutation.lastFundingAt,
+            status: exec.holdingMutation.status,
             updatedAt: serverTimestamp(),
           });
         }
@@ -726,7 +1180,11 @@ export async function executeTradeViaServerAndFirestore(params: {
           id: jm.id,
           uid: params.uid,
           symbol: jm.symbol,
-          side: 'BUY',
+          side: jm.side,
+          positionSide: jm.positionSide,
+          intent: jm.intent,
+          leverage: jm.leverage,
+          fundingCost: 0,
           entryPrice: jm.entryPrice,
           exitPrice: null,
           quantity: jm.quantity,
@@ -740,11 +1198,12 @@ export async function executeTradeViaServerAndFirestore(params: {
           status: 'OPEN',
           createdAt: serverTimestamp(),
         });
-      } else if (exec.journalMutation?.action === 'SETTLE_SELL') {
+      } else if (exec.journalMutation?.action === 'SETTLE_CLOSE') {
         const jm = exec.journalMutation;
         realizedDelta = jm.realizedPnl;
         let remaining = jm.quantity;
         let coveredByOpen = false;
+        const entrySide: 'BUY' | 'SELL' = jm.positionSide === 'SHORT' ? 'SELL' : 'BUY';
 
         for (const openItem of openJournalSnaps) {
           if (remaining <= 1e-8) break;
@@ -753,16 +1212,22 @@ export async function executeTradeViaServerAndFirestore(params: {
           const openEntryPrice = Number(openItem.data.entryPrice);
           const openFees = Number(openItem.data.fees || 0);
           const closeQty = Math.min(remaining, openQty);
-          const exitFeeShare = jm.quantity > 0 ? jm.exitFee * (closeQty / jm.quantity) : 0;
+          const share = jm.quantity > 0 ? closeQty / jm.quantity : 0;
+          const exitFeeShare = jm.exitFee * share;
+          const fundingShare = jm.fundingCost * share;
           const entryFeeShare = openQty > 0 ? openFees * (closeQty / openQty) : 0;
+          const priceDiff =
+            jm.positionSide === 'SHORT'
+              ? (openEntryPrice - jm.exitPrice) * closeQty
+              : (jm.exitPrice - openEntryPrice) * closeQty;
           const slicePnl =
-            Math.round(((jm.exitPrice - openEntryPrice) * closeQty - entryFeeShare - exitFeeShare) * 10000) /
-            10000;
+            Math.round((priceDiff - entryFeeShare - exitFeeShare - fundingShare) * 10000) / 10000;
 
           if (openQty <= remaining + 1e-8) {
             tx.update(openItem.ref, {
               exitPrice: jm.exitPrice,
               fees: Math.round((openFees + exitFeeShare) * 10000) / 10000,
+              fundingCost: Math.round(fundingShare * 10000) / 10000,
               realizedPnl: slicePnl,
               exitDate: jm.exitDate,
               exitReason: jm.exitReason.slice(0, 400),
@@ -781,7 +1246,11 @@ export async function executeTradeViaServerAndFirestore(params: {
               id: closedId,
               uid: params.uid,
               symbol: jm.symbol,
-              side: 'BUY',
+              side: entrySide,
+              positionSide: jm.positionSide,
+              intent: jm.intent,
+              leverage: jm.leverage,
+              fundingCost: Math.round(fundingShare * 10000) / 10000,
               entryPrice: openEntryPrice,
               exitPrice: jm.exitPrice,
               quantity: closeQty,
@@ -805,7 +1274,11 @@ export async function executeTradeViaServerAndFirestore(params: {
             id: closedId,
             uid: params.uid,
             symbol: jm.symbol,
-            side: 'SELL',
+            side: entrySide,
+            positionSide: jm.positionSide,
+            intent: jm.intent,
+            leverage: jm.leverage,
+            fundingCost: jm.fundingCost,
             entryPrice: jm.allocatedAvgEntry,
             exitPrice: jm.exitPrice,
             quantity: jm.quantity,
@@ -850,6 +1323,24 @@ export async function executeTradeViaServerAndFirestore(params: {
         isRead: false,
         createdAt: serverTimestamp(),
       });
+      // 8. Immutable DEMO Audit Log Entry
+      const auditId = makeId('aud');
+      const isFilled = exec.order.status === 'FILLED';
+      const eventType = params.payload.isLiquidation
+        ? 'POSITION_LIQUIDATED'
+        : isFilled
+          ? 'ORDER_FILLED'
+          : 'ORDER_SUBMITTED';
+      tx.set(doc(db, 'users', params.uid, 'audit_logs', auditId), {
+        id: auditId,
+        uid: params.uid,
+        mode: 'DEMO',
+        eventType,
+        symbol: exec.order.symbol.slice(0, 32),
+        summary: `${exec.order.intent || exec.order.side} (${exec.order.positionSide || 'LONG'} ${exec.order.leverage || 1}x) ${exec.order.type} ${exec.order.symbol} -> ${exec.order.status}`.slice(0, 240),
+        details: `Qty: ${exec.order.quantity}, Ref/Fill: $${(exec.order.filledPrice ?? exec.order.limitPrice ?? exec.order.triggerPrice ?? exec.order.requestedPrice).toFixed(4)}, Fee: $${exec.order.fee.toFixed(2)}, Funding: $${(exec.order.fundingCost ?? 0).toFixed(2)}, Strategy: ${exec.order.strategyName}`.slice(0, 1000),
+        createdAt: serverTimestamp(),
+      });
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${params.uid}/orders`);
@@ -865,12 +1356,49 @@ export async function executeTradeViaServerAndFirestore(params: {
 // ---------------------------------------------------------------------------
 // Direct Firestore User Mutations (Strict Rule Compliance)
 // ---------------------------------------------------------------------------
-export async function cancelPendingOrderInFirestore(uid: string, orderId: string): Promise<void> {
+export async function appendAuditLogInFirestore(
+  uid: string,
+  entry: Omit<AuditLogEntry, 'id' | 'uid' | 'createdAt'> & { id?: string }
+): Promise<void> {
+  const id = (entry.id || makeId('aud')).replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const path = `users/${uid}/audit_logs/${id}`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'audit_logs', id), {
+      id,
+      uid,
+      mode: entry.mode === 'REAL' ? 'REAL' : 'DEMO',
+      eventType: entry.eventType.slice(0, 48),
+      symbol: entry.symbol ? entry.symbol.slice(0, 32) : null,
+      summary: entry.summary.slice(0, 240),
+      details: entry.details.slice(0, 1000),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function cancelPendingOrderInFirestore(
+  uid: string,
+  orderId: string,
+  symbol?: string
+): Promise<void> {
   const path = `users/${uid}/orders/${orderId}`;
   try {
     await updateDoc(doc(db, 'users', uid, 'orders', orderId), {
       status: 'CANCELLED',
       rejectionReason: 'Cancelled by trader',
+    });
+    const auditId = makeId('aud');
+    await setDoc(doc(db, 'users', uid, 'audit_logs', auditId), {
+      id: auditId,
+      uid,
+      mode: 'DEMO',
+      eventType: 'ORDER_CANCELLED',
+      symbol: symbol ? symbol.slice(0, 32) : null,
+      summary: `Cancelled DEMO pending order ${orderId}`.slice(0, 240),
+      details: `Trader cancelled resting virtual order ${orderId}.`.slice(0, 1000),
+      createdAt: serverTimestamp(),
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
@@ -881,9 +1409,10 @@ export async function updateHoldingBracketsInFirestore(
   uid: string,
   symbol: TradingPair,
   stopLoss: number | null,
-  takeProfit: number | null
+  takeProfit: number | null,
+  side: PositionSide = 'LONG'
 ): Promise<void> {
-  const docId = holdingDocId(symbol);
+  const docId = holdingDocId(symbol, side);
   const path = `users/${uid}/holdings/${docId}`;
   try {
     await updateDoc(doc(db, 'users', uid, 'holdings', docId), {
@@ -1168,7 +1697,9 @@ export async function appendAIChatPairInFirestore(
 export async function clearAIChatInFirestore(uid: string): Promise<void> {
   const path = `users/${uid}/ai_messages`;
   try {
-    const snap = await getDocs(collection(db, 'users', uid, 'ai_messages'));
+    const snap = await getDocs(
+      query(collection(db, 'users', uid, 'ai_messages'), where('uid', '==', uid))
+    );
     if (snap.empty) return;
     const batch = writeBatch(db);
     snap.docs.forEach((d) => batch.delete(d.ref));
@@ -1193,7 +1724,9 @@ export async function resetDemoAccountInFirestore(uid: string): Promise<void> {
 
   try {
     for (const sub of subcollections) {
-      const snap = await getDocs(collection(db, 'users', uid, sub));
+      const snap = await getDocs(
+        query(collection(db, 'users', uid, sub), where('uid', '==', uid))
+      );
       if (!snap.empty) {
         // Chunk into batches of 400 to stay well below Firestore 500-op batch cap
         for (let i = 0; i < snap.docs.length; i += 400) {
@@ -1242,7 +1775,235 @@ export async function resetDemoAccountInFirestore(uid: string): Promise<void> {
       isRead: false,
       createdAt: serverTimestamp(),
     });
+
+    const auditId = makeId('aud');
+    await setDoc(doc(db, 'users', uid, 'audit_logs', auditId), {
+      id: auditId,
+      uid,
+      mode: 'DEMO',
+      eventType: 'DEMO_RESET',
+      symbol: null,
+      summary: 'Demo Virtual Account Reset to $100,000 USD',
+      details: 'Demo holdings, open orders, journal, and equity curve reset. Real broker connections untouched.',
+      createdAt: serverTimestamp(),
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Quantitative Intelligence Firestore Writers
+// ---------------------------------------------------------------------------
+export async function savePredictionInFirestore(
+  uid: string,
+  pred: PricePredictionRecord
+): Promise<void> {
+  const id = pred.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const path = `users/${uid}/predictions/${id}`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'predictions', id), {
+      id,
+      uid,
+      symbol: pred.symbol,
+      horizon: pred.horizon,
+      horizonSeconds: pred.horizonSeconds,
+      modelId: pred.modelId,
+      modelVersion: pred.modelVersion.slice(0, 40),
+      seed: pred.seed,
+      dataSource: pred.dataSource,
+      marketRegime: pred.marketRegime.slice(0, 32),
+      currentPrice: pred.currentPrice,
+      forecastPrice: pred.forecastPrice,
+      forecastLow: pred.forecastLow,
+      forecastHigh: pred.forecastHigh,
+      expectedChangePct: pred.expectedChangePct,
+      bullishProb: pred.bullishProb,
+      bearishProb: pred.bearishProb,
+      neutralProb: pred.neutralProb,
+      modelUncertaintyPct: pred.modelUncertaintyPct,
+      volatilityAnnualizedPct: pred.volatilityAnnualizedPct,
+      forecastTimestamp: pred.forecastTimestamp.slice(0, 64),
+      expiresAt: pred.expiresAt.slice(0, 64),
+      status: 'PENDING',
+      actualPrice: null,
+      actualChangePct: null,
+      absErrorUsd: null,
+      pctError: null,
+      directionCorrect: null,
+      withinInterval: null,
+      brierScore: null,
+      evaluatedAt: null,
+      modelBreakdown: pred.modelBreakdown.slice(0, 12),
+      forecastPath: pred.forecastPath.slice(0, 20),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function finalizePredictionOutcomeInFirestore(
+  uid: string,
+  evaluated: PricePredictionRecord
+): Promise<void> {
+  const path = `users/${uid}/predictions/${evaluated.id}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'predictions', evaluated.id), {
+      status: 'EVALUATED',
+      actualPrice: evaluated.actualPrice,
+      actualChangePct: evaluated.actualChangePct,
+      absErrorUsd: evaluated.absErrorUsd,
+      pctError: evaluated.pctError,
+      directionCorrect: evaluated.directionCorrect,
+      withinInterval: evaluated.withinInterval,
+      brierScore: evaluated.brierScore,
+      evaluatedAt: evaluated.evaluatedAt,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function saveAISignalInFirestore(
+  uid: string,
+  sig: AISignalRecord
+): Promise<void> {
+  const id = sig.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const path = `users/${uid}/signals/${id}`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'signals', id), {
+      id,
+      uid,
+      symbol: sig.symbol,
+      horizon: sig.horizon,
+      tier: sig.tier.slice(0, 32),
+      direction: sig.direction,
+      opportunityType:
+        sig.opportunityType ??
+        (sig.direction === 'BUY'
+          ? 'LONG_OPPORTUNITY'
+          : sig.direction === 'SELL'
+            ? 'SHORT_OPPORTUNITY'
+            : 'WAIT_NEUTRAL'),
+      currentPrice: sig.currentPrice,
+      forecastRangeLow: sig.forecastRangeLow,
+      forecastRangeHigh: sig.forecastRangeHigh,
+      expectedChangePct: sig.expectedChangePct,
+      entryZoneLow: sig.entryZoneLow ?? null,
+      entryZoneHigh: sig.entryZoneHigh ?? null,
+      invalidationPrice: sig.invalidationPrice ?? sig.stopLossPrice,
+      stopLossPrice: sig.stopLossPrice,
+      takeProfit1Price: sig.takeProfit1Price,
+      takeProfit2Price: sig.takeProfit2Price,
+      riskRewardRatio: sig.riskRewardRatio,
+      riskLevel: sig.riskLevel,
+      calibratedConfidencePct: sig.calibratedConfidencePct,
+      modelVersion: sig.modelVersion.slice(0, 40),
+      supportingEvidence: sig.supportingEvidence.slice(0, 15),
+      conflictingEvidence: sig.conflictingEvidence.slice(0, 15),
+      technicalScore: sig.technicalScore,
+      mlBullishProb: sig.mlBullishProb,
+      sentimentScore: sig.sentimentScore,
+      trendDirection: sig.trendDirection ? sig.trendDirection.slice(0, 200) : null,
+      momentumSummary: sig.momentumSummary ? sig.momentumSummary.slice(0, 200) : null,
+      volumeConfirmation: sig.volumeConfirmation ? sig.volumeConfirmation.slice(0, 200) : null,
+      volatilitySummary: sig.volatilitySummary ? sig.volatilitySummary.slice(0, 200) : null,
+      uncertaintyPct: sig.uncertaintyPct ?? null,
+      supportLevel: sig.supportLevel ?? null,
+      resistanceLevel: sig.resistanceLevel ?? null,
+      expiresAt: sig.expiresAt ? sig.expiresAt.slice(0, 64) : null,
+      paperExecutionStatus: sig.paperExecutionStatus,
+      executedOrderId: sig.executedOrderId ?? null,
+      generatedAt: sig.generatedAt.slice(0, 64),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function updateSignalExecutionInFirestore(
+  uid: string,
+  signalId: string,
+  paperExecutionStatus: AISignalRecord['paperExecutionStatus'],
+  executedOrderId: string | null
+): Promise<void> {
+  const path = `users/${uid}/signals/${signalId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'signals', signalId), {
+      paperExecutionStatus,
+      executedOrderId,
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function saveStrategyExperimentInFirestore(
+  uid: string,
+  exp: StrategyExperimentResult
+): Promise<void> {
+  const id = exp.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const path = `users/${uid}/strategy_experiments/${id}`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'strategy_experiments', id), {
+      id,
+      uid,
+      symbol: exp.symbol,
+      timeframe: exp.timeframe,
+      strategyType: exp.strategyType,
+      objective: exp.objective,
+      trainSplitPct: exp.trainSplitPct,
+      walkForwardFolds: exp.walkForwardFolds,
+      feePct: exp.feePct,
+      slippagePct: exp.slippagePct,
+      candidatesEvaluated: exp.candidatesEvaluated,
+      dataSource: exp.dataSource,
+      bestCandidate: exp.bestCandidate,
+      topCandidates: exp.topCandidates.slice(0, 10),
+      overfittingWarning: exp.overfittingWarning ? exp.overfittingWarning.slice(0, 400) : null,
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function saveMonteCarloInFirestore(
+  uid: string,
+  mc: MonteCarloResult
+): Promise<void> {
+  const id = mc.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+  const path = `users/${uid}/monte_carlo_runs/${id}`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'monte_carlo_runs', id), {
+      id,
+      uid,
+      symbol: mc.symbol,
+      startingCapital: mc.startingCapital,
+      numSimulations: mc.numSimulations,
+      horizonDays: mc.horizonDays,
+      seed: mc.seed,
+      annualizedDriftPct: mc.annualizedDriftPct,
+      annualizedVolPct: mc.annualizedVolPct,
+      medianFinalValue: mc.medianFinalValue,
+      meanFinalValue: mc.meanFinalValue,
+      p5FinalValue: mc.p5FinalValue,
+      p25FinalValue: mc.p25FinalValue,
+      p75FinalValue: mc.p75FinalValue,
+      p95FinalValue: mc.p95FinalValue,
+      medianMaxDrawdownPct: mc.medianMaxDrawdownPct,
+      p95MaxDrawdownPct: mc.p95MaxDrawdownPct,
+      probabilityOfLossPct: mc.probabilityOfLossPct,
+      expectedShortfall95Usd: mc.expectedShortfall95Usd,
+      // Firestore does not allow nested arrays; wrap each path in an object
+      samplePathsEncoded: mc.samplePaths.slice(0, 24).map((pts) => ({ points: pts })),
+      returnHistogram: mc.returnHistogram.slice(0, 16),
+      disclaimer: mc.disclaimer.slice(0, 400),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
   }
 }

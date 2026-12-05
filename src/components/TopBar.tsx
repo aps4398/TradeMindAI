@@ -1,8 +1,10 @@
 import { useState } from 'react';
 import { Bell, CheckCheck, LogOut, Menu, Search, User } from 'lucide-react';
 import type {
+  AccountMode,
   AppNotification,
   DataSource,
+  FeedHealthSnapshot,
   TickerSnapshot,
   TradingPair,
 } from '../../shared/types.ts';
@@ -13,6 +15,10 @@ interface TopBarProps {
   activeSection: NavSection;
   tickers: TickerSnapshot[];
   dataSource: DataSource;
+  feedHealth: FeedHealthSnapshot | null;
+  accountMode: AccountMode;
+  realReady: boolean;
+  onChangeMode: (mode: AccountMode) => void;
   notifications: AppNotification[];
   traderName: string;
   userEmail: string | null;
@@ -27,6 +33,10 @@ export function TopBar({
   activeSection,
   tickers,
   dataSource,
+  feedHealth,
+  accountMode,
+  realReady,
+  onChangeMode,
   notifications,
   traderName,
   userEmail,
@@ -50,7 +60,7 @@ export function TopBar({
   );
 
   return (
-    <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-4 backdrop-blur dark:border-[#1E2533] dark:bg-[#0D1017]/95 sm:px-6">
+    <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-slate-200 bg-white/95 px-4 backdrop-blur dark:border-[#1E2533] dark:bg-[#0D1017]/95 sm:px-6">
       {/* Left: Mobile menu + Section context + Search Market */}
       <div className="flex items-center gap-3 min-w-0">
         <button
@@ -66,7 +76,7 @@ export function TopBar({
           {activeTitle}
         </h1>
 
-        <div className="relative hidden md:block ml-3 w-64">
+        <div className="relative hidden md:block ml-2 w-56 lg:w-64">
           <div className="flex items-center rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 dark:border-[#1E2533] dark:bg-[#131822]">
             <Search className="h-3.5 w-3.5 text-slate-400 shrink-0" />
             <input
@@ -130,22 +140,94 @@ export function TopBar({
         </div>
       </div>
 
-      {/* Right: Persistent Demo Indicator, Live Feed Status, Notifications, Profile */}
-      <div className="flex items-center gap-2.5 shrink-0">
-        <div className="hidden xl:flex items-center rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold tracking-wide text-amber-600 dark:text-amber-400 whitespace-nowrap">
-          DEMO ACCOUNT – $100,000 VIRTUAL CAPITAL
-        </div>
-        <div className="flex xl:hidden items-center rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-600 dark:text-amber-400 whitespace-nowrap">
-          DEMO $100K
+      {/* Right: Dual-Mode Switcher, Banner, Feed Freshness, Notifications, Profile */}
+      <div className="flex items-center gap-2 shrink-0">
+        {/* Mode Switcher */}
+        <div className="flex items-center rounded border border-slate-200 bg-slate-100 p-0.5 text-[11px] dark:border-[#1E2533] dark:bg-[#161B26]">
+          <button
+            type="button"
+            onClick={() => onChangeMode('DEMO')}
+            className={`rounded px-2 py-0.5 font-semibold transition-colors ${
+              accountMode === 'DEMO'
+                ? 'bg-amber-600 text-white'
+                : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            DEMO
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeMode('REAL')}
+            className={`flex items-center gap-1 rounded px-2 py-0.5 font-semibold transition-colors ${
+              accountMode === 'REAL'
+                ? realReady
+                  ? 'bg-emerald-600 text-white'
+                  : 'bg-red-600 text-white'
+                : 'text-slate-500 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <span
+              className={`h-1.5 w-1.5 rounded-full ${
+                realReady ? 'bg-emerald-300' : 'bg-slate-400'
+              }`}
+            />
+            <span>REAL</span>
+          </button>
         </div>
 
-        <div className="hidden sm:flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+        {/* Persistent Account Banner */}
+        {accountMode === 'DEMO' ? (
+          <>
+            <div className="hidden xl:flex items-center rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold tracking-wide text-amber-600 dark:text-amber-400 whitespace-nowrap">
+              DEMO ACCOUNT – $100,000 VIRTUAL CAPITAL
+            </div>
+            <div className="flex xl:hidden items-center rounded border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-600 dark:text-amber-400 whitespace-nowrap">
+              DEMO $100K
+            </div>
+          </>
+        ) : realReady ? (
+          <button
+            type="button"
+            onClick={() => onNavigate('connections')}
+            className="hidden sm:flex items-center rounded border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-semibold tracking-wide text-emerald-600 dark:text-emerald-400 whitespace-nowrap"
+          >
+            REAL ACCOUNT – LIVE BROKER EXECUTION
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => onNavigate('connections')}
+            className="hidden sm:flex items-center rounded border border-red-500/40 bg-red-500/10 px-2.5 py-1 text-[11px] font-semibold tracking-wide text-red-500 whitespace-nowrap"
+          >
+            REAL ACCOUNT – CONNECTION REQUIRED
+          </button>
+        )}
+
+        {/* Feed Freshness */}
+        <div
+          className="hidden sm:flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap"
+          title={
+            feedHealth
+              ? `Last live update: ${feedHealth.lastLiveUpdateAt || 'None'} (${feedHealth.staleAgeSec}s ago)`
+              : undefined
+          }
+        >
           <span
             className={`h-2 w-2 rounded-full ${
-              dataSource === 'BINANCE_LIVE' ? 'bg-emerald-500' : 'bg-amber-500'
+              feedHealth?.isStale
+                ? 'bg-amber-500'
+                : dataSource === 'BINANCE_LIVE'
+                  ? 'bg-emerald-500'
+                  : 'bg-amber-500'
             }`}
           />
-          <span>{dataSource === 'BINANCE_LIVE' ? 'Binance Live' : 'Simulated Feed'}</span>
+          <span>
+            {feedHealth?.isStale
+              ? `Delayed (${feedHealth.staleAgeSec}s)`
+              : dataSource === 'BINANCE_LIVE'
+                ? 'Binance Live'
+                : 'Simulated Feed'}
+          </span>
         </div>
 
         {/* Notifications Popover */}

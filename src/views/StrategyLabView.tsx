@@ -38,6 +38,7 @@ const STRATEGY_TYPES: Array<{ value: StrategyType; label: string }> = [
   { value: 'MOMENTUM_BREAKOUT', label: 'Momentum Breakout' },
   { value: 'MULTI_INDICATOR', label: 'Multi-Indicator Confirmation' },
   { value: 'AI_ASSISTED', label: 'AI-Assisted Quant' },
+  { value: 'GRID', label: 'Adaptive Range Grid' },
 ];
 
 export function StrategyLabView({

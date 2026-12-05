@@ -205,10 +205,16 @@ export function OverviewView({
           <div className="mt-6 border-t border-slate-200 pt-4 dark:border-[#1E2533]">
             <div className="flex items-center justify-between text-xs">
               <span className="font-medium text-slate-600 dark:text-slate-300">
-                Risk Exposure Indicator
+                Margin &amp; Two-Way Exposure
               </span>
               <span className="font-mono font-semibold tabular-nums text-slate-900 dark:text-white">
-                {exposurePct.toFixed(1)}% Invested
+                {exposurePct.toFixed(1)}% Gross
+              </span>
+            </div>
+            <div className="mt-1.5 flex items-center justify-between font-mono text-[11px] text-slate-500">
+              <span>Used Margin: {formatUsd(account.usedMargin)}</span>
+              <span>
+                L {formatUsd(account.longExposureUsd)} / S {formatUsd(account.shortExposureUsd)}
               </span>
             </div>
             <div className="mt-2 h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-[#1A202C]">
@@ -454,33 +460,45 @@ export function OverviewView({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-[#1E2533]">
-                  {journal.slice(0, 8).map((j) => (
-                    <tr key={j.id} className="hover:bg-slate-50 dark:hover:bg-[#161B26]">
-                      <td className="py-2.5 font-medium text-slate-900 dark:text-white">
-                        {j.symbol}
-                      </td>
-                      <td className="py-2.5 text-slate-500">
-                        {j.status} · {j.strategy}
-                      </td>
-                      <td className="py-2.5 text-right font-mono tabular-nums">
-                        {formatQty(j.quantity)}
-                      </td>
-                      <td className="py-2.5 text-right font-mono tabular-nums">
-                        {formatPrice(j.entryPrice)}
-                      </td>
-                      <td
-                        className={`py-2.5 text-right font-mono tabular-nums ${
-                          j.status === 'OPEN'
-                            ? 'text-slate-400'
-                            : j.realizedPnl >= 0
-                              ? 'text-emerald-500'
-                              : 'text-red-500'
-                        }`}
-                      >
-                        {j.status === 'OPEN' ? 'Open' : formatUsd(j.realizedPnl, true)}
-                      </td>
-                    </tr>
-                  ))}
+                  {journal.slice(0, 8).map((j) => {
+                    const dir = j.positionSide || (j.side === 'SELL' ? 'SHORT' : 'LONG');
+                    return (
+                      <tr key={j.id} className="hover:bg-slate-50 dark:hover:bg-[#161B26]">
+                        <td className="py-2.5 font-medium text-slate-900 dark:text-white">
+                          <span>{j.symbol}</span>{' '}
+                          <span
+                            className={`rounded px-1 py-0.5 font-mono text-[10px] font-bold ${
+                              dir === 'LONG'
+                                ? 'bg-emerald-500/15 text-emerald-500'
+                                : 'bg-red-500/15 text-red-500'
+                            }`}
+                          >
+                            {dir}
+                          </span>
+                        </td>
+                        <td className="py-2.5 text-slate-500">
+                          {j.status} · {j.strategy}
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums">
+                          {formatQty(j.quantity)}
+                        </td>
+                        <td className="py-2.5 text-right font-mono tabular-nums">
+                          {formatPrice(j.entryPrice)}
+                        </td>
+                        <td
+                          className={`py-2.5 text-right font-mono tabular-nums ${
+                            j.status === 'OPEN'
+                              ? 'text-slate-400'
+                              : j.realizedPnl >= 0
+                                ? 'text-emerald-500'
+                                : 'text-red-500'
+                          }`}
+                        >
+                          {j.status === 'OPEN' ? 'Open' : formatUsd(j.realizedPnl, true)}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

@@ -70,6 +70,7 @@ service cloud.firestore {
           'maxDrawdownPct',
           'maxPositionExposurePct',
           'maxSimultaneousPositions',
+          'maxLeverage',
           'defaultFeePct',
           'defaultSlippagePct',
           'theme',
@@ -81,6 +82,7 @@ service cloud.firestore {
         && rs.maxDrawdownPct is number && rs.maxDrawdownPct > 0 && rs.maxDrawdownPct <= 100
         && rs.maxPositionExposurePct is number && rs.maxPositionExposurePct > 0 && rs.maxPositionExposurePct <= 100
         && rs.maxSimultaneousPositions is number && rs.maxSimultaneousPositions >= 1 && rs.maxSimultaneousPositions <= 50
+        && (!('maxLeverage' in rs) || rs.maxLeverage == null || (rs.maxLeverage is number && rs.maxLeverage >= 1 && rs.maxLeverage <= 20))
         && rs.defaultFeePct is number && rs.defaultFeePct >= 0 && rs.defaultFeePct <= 5
         && rs.defaultSlippagePct is number && rs.defaultSlippagePct >= 0 && rs.defaultSlippagePct <= 5
         && (rs.theme == 'dark' || rs.theme == 'light')
@@ -201,20 +203,38 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'uid',
           'symbol',
+          'side',
           'quantity',
           'avgEntryPrice',
           'costBasis',
+          'leverage',
+          'marginUsed',
+          'liquidationPrice',
+          'realizedPnl',
+          'accumulatedFunding',
           'stopLoss',
           'takeProfit',
+          'openedAt',
+          'lastFundingAt',
+          'status',
           'updatedAt'
         ])
         && data.uid == userId
         && isStr(data.symbol, 20)
+        && (!('side' in data) || data.side == null || data.side == 'LONG' || data.side == 'SHORT')
         && data.quantity is number && data.quantity > 0
         && data.avgEntryPrice is number && data.avgEntryPrice > 0
         && data.costBasis is number && data.costBasis >= 0
+        && (!('leverage' in data) || data.leverage == null || (data.leverage is number && data.leverage >= 1 && data.leverage <= 20))
+        && isOptNum(data, 'marginUsed')
+        && isOptNum(data, 'liquidationPrice')
+        && isOptNum(data, 'realizedPnl')
+        && isOptNum(data, 'accumulatedFunding')
         && isOptNum(data, 'stopLoss')
         && isOptNum(data, 'takeProfit')
+        && isOptStr(data, 'openedAt', 64)
+        && isOptStr(data, 'lastFundingAt', 64)
+        && (!('status' in data) || data.status == null || data.status == 'OPEN' || data.status == 'LIQUIDATED')
         && data.updatedAt is timestamp;
     }
 
@@ -240,11 +260,20 @@ service cloud.firestore {
           'clientOrderId',
           'symbol',
           'side',
+          'positionSide',
+          'intent',
+          'leverage',
+          'marginImpact',
+          'fundingCost',
           'type',
           'status',
           'quantity',
           'requestedPrice',
           'limitPrice',
+          'triggerPrice',
+          'ocoTargetPrice',
+          'ocoStopPrice',
+          'accountMode',
           'filledPrice',
           'fee',
           'slippageCost',
@@ -261,11 +290,27 @@ service cloud.firestore {
         && isOptStr(data, 'clientOrderId', 128)
         && isStr(data.symbol, 20)
         && (data.side == 'BUY' || data.side == 'SELL')
-        && (data.type == 'MARKET' || data.type == 'LIMIT')
+        && (!('positionSide' in data) || data.positionSide == null || data.positionSide == 'LONG' || data.positionSide == 'SHORT')
+        && isOptStr(data, 'intent', 24)
+        && isOptNum(data, 'leverage')
+        && isOptNum(data, 'marginImpact')
+        && isOptNum(data, 'fundingCost')
+        && (
+          data.type == 'MARKET'
+          || data.type == 'LIMIT'
+          || data.type == 'STOP_MARKET'
+          || data.type == 'STOP_LIMIT'
+          || data.type == 'TAKE_PROFIT'
+          || data.type == 'OCO'
+        )
         && (data.status == 'PENDING' || data.status == 'FILLED' || data.status == 'CANCELLED' || data.status == 'REJECTED')
         && data.quantity is number && data.quantity > 0
         && data.requestedPrice is number && data.requestedPrice > 0
         && isOptNum(data, 'limitPrice')
+        && isOptNum(data, 'triggerPrice')
+        && isOptNum(data, 'ocoTargetPrice')
+        && isOptNum(data, 'ocoStopPrice')
+        && (!('accountMode' in data) || data.accountMode == null || data.accountMode == 'DEMO' || data.accountMode == 'REAL')
         && isOptNum(data, 'filledPrice')
         && data.fee is number && data.fee >= 0
         && data.slippageCost is number && data.slippageCost >= 0
@@ -299,6 +344,10 @@ service cloud.firestore {
           'uid',
           'symbol',
           'side',
+          'positionSide',
+          'intent',
+          'leverage',
+          'fundingCost',
           'entryPrice',
           'exitPrice',
           'quantity',
@@ -316,6 +365,10 @@ service cloud.firestore {
         && isStr(data.id, 128)
         && isStr(data.symbol, 20)
         && (data.side == 'BUY' || data.side == 'SELL')
+        && (!('positionSide' in data) || data.positionSide == null || data.positionSide == 'LONG' || data.positionSide == 'SHORT')
+        && isOptStr(data, 'intent', 24)
+        && isOptNum(data, 'leverage')
+        && isOptNum(data, 'fundingCost')
         && data.entryPrice is number && data.entryPrice > 0
         && isOptNum(data, 'exitPrice')
         && data.quantity is number && data.quantity > 0
@@ -544,6 +597,211 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isOptBool(data, key) {
+      return !(key in data) || data[key] == null || (data[key] is bool);
+    }
+
+    function isValidPrediction(data, userId) {
+      return data.keys().hasAll([
+          'id', 'uid', 'symbol', 'horizon', 'horizonSeconds', 'modelId', 'modelVersion',
+          'seed', 'dataSource', 'marketRegime', 'currentPrice', 'forecastPrice',
+          'forecastLow', 'forecastHigh', 'expectedChangePct', 'bullishProb',
+          'bearishProb', 'neutralProb', 'modelUncertaintyPct', 'volatilityAnnualizedPct',
+          'forecastTimestamp', 'expiresAt', 'status', 'modelBreakdown', 'forecastPath', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'uid', 'symbol', 'horizon', 'horizonSeconds', 'modelId', 'modelVersion',
+          'seed', 'dataSource', 'marketRegime', 'currentPrice', 'forecastPrice',
+          'forecastLow', 'forecastHigh', 'expectedChangePct', 'bullishProb',
+          'bearishProb', 'neutralProb', 'modelUncertaintyPct', 'volatilityAnnualizedPct',
+          'forecastTimestamp', 'expiresAt', 'status', 'actualPrice', 'actualChangePct',
+          'absErrorUsd', 'pctError', 'directionCorrect', 'withinInterval', 'brierScore',
+          'evaluatedAt', 'modelBreakdown', 'forecastPath', 'createdAt'
+        ])
+        && data.uid == userId
+        && isStr(data.id, 128)
+        && isStr(data.symbol, 20)
+        && isStr(data.horizon, 8)
+        && data.horizonSeconds is number && data.horizonSeconds > 0
+        && isStr(data.modelId, 40)
+        && isStr(data.modelVersion, 40)
+        && data.seed is number
+        && (data.dataSource == 'BINANCE_LIVE' || data.dataSource == 'SIMULATED')
+        && isStr(data.marketRegime, 32)
+        && data.currentPrice is number && data.currentPrice > 0
+        && data.forecastPrice is number && data.forecastPrice > 0
+        && data.forecastLow is number && data.forecastLow > 0
+        && data.forecastHigh is number && data.forecastHigh > 0
+        && data.expectedChangePct is number
+        && data.bullishProb is number && data.bullishProb >= 0 && data.bullishProb <= 100
+        && data.bearishProb is number && data.bearishProb >= 0 && data.bearishProb <= 100
+        && data.neutralProb is number && data.neutralProb >= 0 && data.neutralProb <= 100
+        && data.modelUncertaintyPct is number
+        && data.volatilityAnnualizedPct is number
+        && isStr(data.forecastTimestamp, 64)
+        && isStr(data.expiresAt, 64)
+        && (data.status == 'PENDING' || data.status == 'EVALUATED')
+        && isOptNum(data, 'actualPrice')
+        && isOptNum(data, 'actualChangePct')
+        && isOptNum(data, 'absErrorUsd')
+        && isOptNum(data, 'pctError')
+        && isOptBool(data, 'directionCorrect')
+        && isOptBool(data, 'withinInterval')
+        && isOptNum(data, 'brierScore')
+        && isOptStr(data, 'evaluatedAt', 64)
+        && data.modelBreakdown is list && data.modelBreakdown.size() <= 16
+        && data.forecastPath is list && data.forecastPath.size() <= 24
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAISignal(data, userId) {
+      return data.keys().hasAll([
+          'id', 'uid', 'symbol', 'horizon', 'tier', 'direction', 'currentPrice',
+          'forecastRangeLow', 'forecastRangeHigh', 'expectedChangePct', 'stopLossPrice',
+          'takeProfit1Price', 'takeProfit2Price', 'riskRewardRatio', 'riskLevel',
+          'calibratedConfidencePct', 'modelVersion', 'supportingEvidence', 'conflictingEvidence',
+          'technicalScore', 'mlBullishProb', 'sentimentScore', 'paperExecutionStatus',
+          'generatedAt', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'uid', 'symbol', 'horizon', 'tier', 'direction', 'opportunityType', 'currentPrice',
+          'forecastRangeLow', 'forecastRangeHigh', 'expectedChangePct', 'entryZoneLow', 'entryZoneHigh',
+          'invalidationPrice', 'stopLossPrice', 'takeProfit1Price', 'takeProfit2Price',
+          'riskRewardRatio', 'riskLevel', 'calibratedConfidencePct', 'modelVersion',
+          'supportingEvidence', 'conflictingEvidence', 'technicalScore', 'mlBullishProb',
+          'sentimentScore', 'trendDirection', 'momentumSummary', 'volumeConfirmation',
+          'volatilitySummary', 'uncertaintyPct', 'supportLevel', 'resistanceLevel', 'expiresAt',
+          'paperExecutionStatus', 'executedOrderId', 'generatedAt', 'createdAt'
+        ])
+        && data.uid == userId
+        && isStr(data.id, 128)
+        && isStr(data.symbol, 20)
+        && isStr(data.horizon, 8)
+        && isStr(data.tier, 32)
+        && (data.direction == 'BUY' || data.direction == 'SELL' || data.direction == 'HOLD')
+        && (!('opportunityType' in data) || data.opportunityType == null || data.opportunityType == 'LONG_OPPORTUNITY' || data.opportunityType == 'SHORT_OPPORTUNITY' || data.opportunityType == 'WAIT_NEUTRAL')
+        && data.currentPrice is number && data.currentPrice > 0
+        && data.forecastRangeLow is number
+        && data.forecastRangeHigh is number
+        && data.expectedChangePct is number
+        && isOptNum(data, 'entryZoneLow')
+        && isOptNum(data, 'entryZoneHigh')
+        && isOptNum(data, 'invalidationPrice')
+        && data.stopLossPrice is number
+        && data.takeProfit1Price is number
+        && data.takeProfit2Price is number
+        && data.riskRewardRatio is number
+        && isStr(data.riskLevel, 24)
+        && data.calibratedConfidencePct is number
+        && isStr(data.modelVersion, 40)
+        && data.supportingEvidence is list && data.supportingEvidence.size() <= 20
+        && data.conflictingEvidence is list && data.conflictingEvidence.size() <= 20
+        && data.technicalScore is number
+        && data.mlBullishProb is number
+        && data.sentimentScore is number
+        && isOptStr(data, 'trendDirection', 200)
+        && isOptStr(data, 'momentumSummary', 200)
+        && isOptStr(data, 'volumeConfirmation', 200)
+        && isOptStr(data, 'volatilitySummary', 200)
+        && isOptNum(data, 'uncertaintyPct')
+        && isOptNum(data, 'supportLevel')
+        && isOptNum(data, 'resistanceLevel')
+        && isOptStr(data, 'expiresAt', 64)
+        && (data.paperExecutionStatus == 'NONE' || data.paperExecutionStatus == 'EXECUTED' || data.paperExecutionStatus == 'BLOCKED' || data.paperExecutionStatus == 'DISMISSED')
+        && isOptStr(data, 'executedOrderId', 128)
+        && isStr(data.generatedAt, 64)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidStrategyExperiment(data, userId) {
+      return data.keys().hasAll([
+          'id', 'uid', 'symbol', 'timeframe', 'strategyType', 'objective',
+          'trainSplitPct', 'walkForwardFolds', 'feePct', 'slippagePct',
+          'candidatesEvaluated', 'dataSource', 'bestCandidate', 'topCandidates', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'uid', 'symbol', 'timeframe', 'strategyType', 'objective',
+          'trainSplitPct', 'walkForwardFolds', 'feePct', 'slippagePct',
+          'candidatesEvaluated', 'dataSource', 'bestCandidate', 'topCandidates',
+          'overfittingWarning', 'createdAt'
+        ])
+        && data.uid == userId
+        && isStr(data.id, 128)
+        && isStr(data.symbol, 20)
+        && isStr(data.timeframe, 8)
+        && isStr(data.strategyType, 40)
+        && isStr(data.objective, 32)
+        && data.trainSplitPct is number
+        && data.walkForwardFolds is number
+        && data.feePct is number
+        && data.slippagePct is number
+        && data.candidatesEvaluated is number
+        && (data.dataSource == 'BINANCE_LIVE' || data.dataSource == 'SIMULATED')
+        && data.bestCandidate is map
+        && data.topCandidates is list && data.topCandidates.size() <= 15
+        && isOptStr(data, 'overfittingWarning', 400)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMonteCarloRun(data, userId) {
+      return data.keys().hasAll([
+          'id', 'uid', 'symbol', 'startingCapital', 'numSimulations', 'horizonDays',
+          'seed', 'annualizedDriftPct', 'annualizedVolPct', 'medianFinalValue',
+          'meanFinalValue', 'p5FinalValue', 'p25FinalValue', 'p75FinalValue',
+          'p95FinalValue', 'medianMaxDrawdownPct', 'p95MaxDrawdownPct',
+          'probabilityOfLossPct', 'expectedShortfall95Usd', 'samplePathsEncoded',
+          'returnHistogram', 'disclaimer', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'uid', 'symbol', 'startingCapital', 'numSimulations', 'horizonDays',
+          'seed', 'annualizedDriftPct', 'annualizedVolPct', 'medianFinalValue',
+          'meanFinalValue', 'p5FinalValue', 'p25FinalValue', 'p75FinalValue',
+          'p95FinalValue', 'medianMaxDrawdownPct', 'p95MaxDrawdownPct',
+          'probabilityOfLossPct', 'expectedShortfall95Usd', 'samplePathsEncoded',
+          'returnHistogram', 'disclaimer', 'createdAt'
+        ])
+        && data.uid == userId
+        && isStr(data.id, 128)
+        && isStr(data.symbol, 20)
+        && data.startingCapital is number && data.startingCapital > 0
+        && data.numSimulations is number && data.numSimulations >= 1000
+        && data.horizonDays is number && data.horizonDays >= 1
+        && data.seed is number
+        && data.annualizedDriftPct is number
+        && data.annualizedVolPct is number
+        && data.medianFinalValue is number
+        && data.meanFinalValue is number
+        && data.p5FinalValue is number
+        && data.p25FinalValue is number
+        && data.p75FinalValue is number
+        && data.p95FinalValue is number
+        && data.medianMaxDrawdownPct is number
+        && data.p95MaxDrawdownPct is number
+        && data.probabilityOfLossPct is number
+        && data.expectedShortfall95Usd is number
+        && data.samplePathsEncoded is list && data.samplePathsEncoded.size() <= 30
+        && data.returnHistogram is list && data.returnHistogram.size() <= 20
+        && isStr(data.disclaimer, 400)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAuditLog(data, userId) {
+      return data.keys().hasAll([
+          'id', 'uid', 'mode', 'eventType', 'summary', 'details', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'uid', 'mode', 'eventType', 'symbol', 'summary', 'details', 'createdAt'
+        ])
+        && data.uid == userId
+        && isStr(data.id, 128)
+        && (data.mode == 'DEMO' || data.mode == 'REAL')
+        && isStr(data.eventType, 48)
+        && isOptStr(data, 'symbol', 32)
+        && isStr(data.summary, 240)
+        && isStr(data.details, 1000)
+        && data.createdAt is timestamp;
+    }
+
     // -------------------------------------------------------------------------
     // User-Scoped Collection Rules
     // -------------------------------------------------------------------------
@@ -613,9 +871,12 @@ service cloud.firestore {
           && isValidHolding(incoming(), userId)
           && incoming().uid == existing().uid
           && incoming().symbol == existing().symbol
+          && (!('side' in existing()) || !('side' in incoming()) || incoming().side == existing().side)
           && incoming().updatedAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'quantity', 'avgEntryPrice', 'costBasis', 'stopLoss', 'takeProfit', 'updatedAt'
+            'quantity', 'avgEntryPrice', 'costBasis', 'leverage', 'marginUsed',
+            'liquidationPrice', 'realizedPnl', 'accumulatedFunding', 'stopLoss',
+            'takeProfit', 'openedAt', 'lastFundingAt', 'status', 'updatedAt'
           ]);
         allow delete: if isOwner(userId) && isValidId(holdingId);
       }
@@ -637,7 +898,7 @@ service cloud.firestore {
           && incoming().uid == existing().uid
           && incoming().createdAt == existing().createdAt
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'status', 'filledPrice', 'fee', 'slippageCost', 'rejectionReason', 'filledAt'
+            'status', 'filledPrice', 'fee', 'slippageCost', 'marginImpact', 'fundingCost', 'rejectionReason', 'filledAt'
           ]);
         allow delete: if isOwner(userId) && isValidId(orderId);
       }
@@ -659,7 +920,7 @@ service cloud.firestore {
           && incoming().uid == existing().uid
           && incoming().createdAt == existing().createdAt
           && incoming().diff(existing()).affectedKeys().hasOnly([
-            'exitPrice', 'quantity', 'fees', 'realizedPnl', 'exitDate', 'exitReason', 'status'
+            'exitPrice', 'quantity', 'fees', 'fundingCost', 'realizedPnl', 'exitDate', 'exitReason', 'status'
           ]);
         allow delete: if isOwner(userId) && isValidId(tradeId);
       }
@@ -766,6 +1027,92 @@ service cloud.firestore {
           && parentUserExists(userId);
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(msgId);
+      }
+
+      // Immutable ML Prediction Audit Log (never deletable; single PENDING -> EVALUATED transition)
+      match /predictions/{predId} {
+        allow get: if isOwner(userId) && isValidId(predId);
+        allow list: if isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(predId)
+          && isValidPrediction(incoming(), userId)
+          && incoming().id == predId
+          && incoming().status == 'PENDING'
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(predId)
+          && isValidPrediction(incoming(), userId)
+          && existing().status == 'PENDING'
+          && incoming().status == 'EVALUATED'
+          && incoming().id == existing().id
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'status', 'actualPrice', 'actualChangePct', 'absErrorUsd',
+            'pctError', 'directionCorrect', 'withinInterval', 'brierScore', 'evaluatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /signals/{signalId} {
+        allow get: if isOwner(userId) && isValidId(signalId);
+        allow list: if isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(signalId)
+          && isValidAISignal(incoming(), userId)
+          && incoming().id == signalId
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(signalId)
+          && isValidAISignal(incoming(), userId)
+          && incoming().id == existing().id
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'paperExecutionStatus', 'executedOrderId'
+          ]);
+        allow delete: if isOwner(userId) && isValidId(signalId);
+      }
+
+      match /strategy_experiments/{expId} {
+        allow get: if isOwner(userId) && isValidId(expId);
+        allow list: if isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(expId)
+          && isValidStrategyExperiment(incoming(), userId)
+          && incoming().id == expId
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(expId);
+      }
+
+      match /monte_carlo_runs/{runId} {
+        allow get: if isOwner(userId) && isValidId(runId);
+        allow list: if isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(runId)
+          && isValidMonteCarloRun(incoming(), userId)
+          && incoming().id == runId
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(runId);
+      }
+
+      // Immutable Audit Trail (never editable or deletable by clients)
+      match /audit_logs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId) && resource.data.uid == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(logId)
+          && isValidAuditLog(incoming(), userId)
+          && incoming().id == logId
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+        allow update, delete: if false;
       }
     }
   }

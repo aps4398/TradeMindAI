@@ -43,6 +43,7 @@ const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
   '1m': 60,
   '5m': 300,
   '15m': 900,
+  '30m': 1800,
   '1h': 3600,
   '4h': 14400,
   '1d': 86400,
@@ -360,6 +361,20 @@ class MarketDataService {
       return 'BINANCE_LIVE';
     }
     return 'SIMULATED';
+  }
+
+  public getFeedHealth() {
+    const now = Date.now();
+    const staleAgeSec =
+      this.lastLiveSuccessMs > 0 ? Math.max(0, Math.round((now - this.lastLiveSuccessMs) / 1000)) : 0;
+    const isStale = this.lastLiveSuccessMs > 0 && now - this.lastLiveSuccessMs > 45000;
+    return {
+      dataSource: this.getGlobalDataSource(),
+      binanceLiveConnected: this.binanceLiveConnected,
+      lastLiveUpdateAt: this.lastLiveSuccessMs > 0 ? new Date(this.lastLiveSuccessMs).toISOString() : null,
+      staleAgeSec,
+      isStale,
+    };
   }
 
   public async getCandles(

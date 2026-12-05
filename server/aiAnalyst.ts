@@ -299,3 +299,117 @@ export async function reviewStrategyWithAI(
     throw error;
   }
 }
+
+export async function explainPredictionWithAI(params: {
+  prediction: Record<string, unknown>;
+  technicals: Record<string, unknown>;
+  sentimentSummary?: Record<string, unknown>;
+  previousPrediction?: Record<string, unknown> | null;
+  portfolioCtx?: PortfolioAIContext;
+}): Promise<{
+  explanation: string;
+  generatedAt: string;
+}> {
+  try {
+    const ai = getGeminiClient();
+    const symbol = (params.prediction.symbol as TradingPair) || 'BTC/USDT';
+    const { contextText } = await buildGroundedContext(symbol, '1h', params.portfolioCtx);
+
+    const prompt = `Analyze this quantitative ML forecast and explain to a trader in clear, structured sections:
+1. Why the ensemble and sub-models arrived at this forecasted range and directional probabilities.
+2. Which technical indicators & patterns support the forecast, and which conflicting signals or divergence exist.
+3. Bullish vs Bearish scenarios with invalidation levels and why model uncertainty is at its current level.
+4. ${params.previousPrediction ? 'Explain specifically why the prediction shifted compared to the prior forecast provided.' : 'Explain what market changes would cause this forecast to shift.'}
+
+Prediction Telemetry JSON:
+${JSON.stringify(params.prediction, null, 2)}
+
+${params.previousPrediction ? `Prior Prediction JSON:\n${JSON.stringify(params.previousPrediction, null, 2)}\n` : ''}
+Technical Structure JSON:
+${JSON.stringify(params.technicals, null, 2)}
+
+${params.sentimentSummary ? `Market Sentiment JSON:\n${JSON.stringify(params.sentimentSummary, null, 2)}\n` : ''}
+Market & Portfolio Telemetry:
+${contextText}`;
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: prompt,
+      config: {
+        systemInstruction: SYSTEM_INSTRUCTION,
+      },
+    });
+
+    return {
+      explanation: (response.text ?? '').trim(),
+      generatedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    const mapped = mapGeminiError(err);
+    const error = new Error(mapped.message) as Error & { statusCode?: number };
+    error.statusCode = mapped.status;
+    throw error;
+  }
+}
+
+export async function compareAssetsWithAI(params: {
+  symbols: TradingPair[];
+  portfolioCtx?: PortfolioAIContext;
+}): Promise<{
+  comparison: string;
+  generatedAt: string;
+}> {
+  try {
+    const ai = getGeminiClient();
+    const pairs = params.symbols.slice(0, 4);
+    const { contextText } = await buildGroundedContext(pairs[0] || 'BTC/USDT', '1h', params.portfolioCtx);
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: `Compare these crypto assets strictly on relative momentum, trend alignment, RSI/EMA posture, volatility, and portfolio diversification fit: ${pairs.join(', ')}.\n\nTelemetry:\n${contextText}`,
+      config: {
+        systemInstruction: SYSTEM_INSTRUCTION,
+      },
+    });
+
+    return {
+      comparison: (response.text ?? '').trim(),
+      generatedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    const mapped = mapGeminiError(err);
+    const error = new Error(mapped.message) as Error & { statusCode?: number };
+    error.statusCode = mapped.status;
+    throw error;
+  }
+}
+
+export async function analyzePortfolioRiskWithAI(
+  portfolioCtx: PortfolioAIContext
+): Promise<{
+  report: string;
+  generatedAt: string;
+}> {
+  try {
+    const ai = getGeminiClient();
+    const { contextText } = await buildGroundedContext('BTC/USDT', '1h', portfolioCtx);
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: `Analyze this $100,000 paper portfolio's asset concentration, unrealized P&L drivers, cash buffer, drawdown exposure, and key market correlations using ONLY the verified telemetry JSON:\n\n${contextText}`,
+      config: {
+        systemInstruction: SYSTEM_INSTRUCTION,
+      },
+    });
+
+    return {
+      report: (response.text ?? '').trim(),
+      generatedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    const mapped = mapGeminiError(err);
+    const error = new Error(mapped.message) as Error & { statusCode?: number };
+    error.statusCode = mapped.status;
+    throw error;
+  }
+}

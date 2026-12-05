@@ -286,6 +286,35 @@ export function evaluateStrategySignal(
       }
       return { signal: 'HOLD', reason: `Quant score ${score} neutral`, score };
     }
+
+    case 'GRID': {
+      const lookback = Math.max(12, Math.round(strategy.params.lookback ?? 24));
+      const stepPct = Math.max(0.2, Number(strategy.params.stepPct ?? 0.75));
+      const tpSteps = Math.max(1, Number(strategy.params.takeProfitSteps ?? 2));
+      if (slice.length < lookback + 2) {
+        return { signal: 'HOLD', reason: 'Calibrating grid range anchor', score: 0 };
+      }
+      const win = slice.slice(-lookback - 1, -1);
+      const anchor = win.reduce((acc, c) => acc + c.close, 0) / win.length;
+      const buyLevel = anchor * (1 - stepPct / 100);
+      const sellLevel = anchor * (1 + (stepPct * tpSteps) / 100);
+
+      if (prev.close > buyLevel && last.close <= buyLevel) {
+        return {
+          signal: 'BUY',
+          reason: `Price crossed lower grid step ($${buyLevel.toFixed(2)}, -${stepPct}% below $${anchor.toFixed(2)} anchor)`,
+          score: 2,
+        };
+      }
+      if (prev.close < sellLevel && last.close >= sellLevel) {
+        return {
+          signal: 'SELL',
+          reason: `Price reached upper grid take-profit step ($${sellLevel.toFixed(2)})`,
+          score: -2,
+        };
+      }
+      return { signal: 'HOLD', reason: `Inside grid band around $${anchor.toFixed(2)}`, score: 0 };
+    }
   }
 }
 

@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Calculator, ShieldAlert, ShieldCheck } from 'lucide-react';
 import type { AccountState, Holding, RiskSettings } from '../../shared/types.ts';
+import { RECOMMENDED_RISK_DEFAULTS } from '../lib/firestoreStore.ts';
 import { formatPct, formatUsd } from '../utils/format.ts';
 
 interface RiskManagementViewProps {
@@ -23,6 +24,7 @@ export function RiskManagementView({
   const [maxDrawdown, setMaxDrawdown] = useState(String(riskSettings.maxDrawdownPct));
   const [maxExposure, setMaxExposure] = useState(String(riskSettings.maxPositionExposurePct));
   const [maxPositions, setMaxPositions] = useState(String(riskSettings.maxSimultaneousPositions));
+  const [maxLeverage, setMaxLeverage] = useState(String(riskSettings.maxLeverage ?? 5));
   const [savedNotice, setSavedNotice] = useState(false);
 
   // Position Size & Risk/Reward Calculator state
@@ -59,6 +61,7 @@ export function RiskManagementView({
       maxDrawdownPct: Math.max(1, Number(maxDrawdown) || 10),
       maxPositionExposurePct: Math.max(1, Number(maxExposure) || 20),
       maxSimultaneousPositions: Math.max(1, Math.round(Number(maxPositions) || 5)),
+      maxLeverage: Math.min(10, Math.max(1, Math.round(Number(maxLeverage) || 5))),
     });
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 3000);
@@ -83,7 +86,7 @@ export function RiskManagementView({
             <p className="mt-0.5 text-xs text-slate-500">
               {account.tradingHalted
                 ? account.haltReason
-                : 'All manual and automated orders are validated against exposure, daily loss, drawdown, and stop-risk rules before execution.'}
+                : 'All manual and automated Long/Short orders are validated against margin, leverage cap, liquidation distance, exposure, daily loss, and drawdown rules.'}
             </p>
           </div>
         </div>
@@ -102,7 +105,7 @@ export function RiskManagementView({
       </section>
 
       {/* Live Risk Threshold Monitors */}
-      <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-6">
         {[
           {
             label: 'Daily Loss Monitor',
@@ -140,6 +143,26 @@ export function RiskManagementView({
               (holdings.length / Math.max(riskSettings.maxSimultaneousPositions, 1)) * 100
             ),
           },
+          {
+            label: 'Used Margin / Free',
+            current: formatUsd(account.usedMargin),
+            limit: `Free ${formatUsd(account.freeMargin)}`,
+            pct: Math.min(
+              100,
+              account.totalEquity > 0 ? (account.usedMargin / account.totalEquity) * 100 : 0
+            ),
+          },
+          {
+            label: 'Long / Short Exposure',
+            current: formatUsd(account.longExposureUsd),
+            limit: `Short ${formatUsd(account.shortExposureUsd)}`,
+            pct: Math.min(
+              100,
+              account.totalEquity > 0
+                ? ((account.longExposureUsd + account.shortExposureUsd) / account.totalEquity) * 50
+                : 0
+            ),
+          },
         ].map((m) => (
           <div
             key={m.label}
@@ -147,9 +170,9 @@ export function RiskManagementView({
           >
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-500">{m.label}</span>
-              <span className="font-mono text-[11px] text-slate-400">{m.limit}</span>
+              <span className="font-mono text-[10px] text-slate-400">{m.limit}</span>
             </div>
-            <div className="mt-1.5 font-mono text-lg font-bold tabular-nums text-slate-900 dark:text-white">
+            <div className="mt-1.5 font-mono text-base font-bold tabular-nums text-slate-900 dark:text-white">
               {m.current}
             </div>
             <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-[#1E2533]">
@@ -174,7 +197,7 @@ export function RiskManagementView({
             Risk Guardrail Rules (Server-Enforced)
           </h3>
           <p className="mb-4 text-xs text-slate-500">
-            Configure institutional capital preservation thresholds
+            Configure institutional capital preservation &amp; leverage thresholds
           </p>
 
           <div className="space-y-3 text-xs">
@@ -239,18 +262,58 @@ export function RiskManagementView({
                 className="w-28 rounded border border-slate-200 bg-slate-50 px-3 py-1.5 text-right font-mono dark:border-[#1E2533] dark:bg-[#161B26]"
               />
             </div>
+            <div className="flex items-center justify-between gap-4">
+              <label className="text-slate-600 dark:text-slate-300">
+                Max Allowed Leverage (1x – 10x)
+              </label>
+              <input
+                type="number"
+                step="1"
+                min="1"
+                max="10"
+                value={maxLeverage}
+                onChange={(e) => setMaxLeverage(e.target.value)}
+                className="w-28 rounded border border-slate-200 bg-slate-50 px-3 py-1.5 text-right font-mono dark:border-[#1E2533] dark:bg-[#161B26]"
+              />
+            </div>
           </div>
 
-          <div className="mt-5 flex items-center justify-between">
-            <span className="text-xs text-emerald-500">
-              {savedNotice ? 'Risk rules saved and active.' : ''}
-            </span>
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-2">
             <button
-              type="submit"
-              className="rounded bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+              type="button"
+              onClick={async () => {
+                setMaxRiskPerTrade(String(RECOMMENDED_RISK_DEFAULTS.maxRiskPerTradePct));
+                setMaxDailyLoss(String(RECOMMENDED_RISK_DEFAULTS.maxDailyLossPct));
+                setMaxDrawdown(String(RECOMMENDED_RISK_DEFAULTS.maxDrawdownPct));
+                setMaxExposure(String(RECOMMENDED_RISK_DEFAULTS.maxPositionExposurePct));
+                setMaxPositions(String(RECOMMENDED_RISK_DEFAULTS.maxSimultaneousPositions));
+                setMaxLeverage(String(RECOMMENDED_RISK_DEFAULTS.maxLeverage ?? 5));
+                await onUpdateRiskSettings({
+                  maxRiskPerTradePct: RECOMMENDED_RISK_DEFAULTS.maxRiskPerTradePct,
+                  maxDailyLossPct: RECOMMENDED_RISK_DEFAULTS.maxDailyLossPct,
+                  maxDrawdownPct: RECOMMENDED_RISK_DEFAULTS.maxDrawdownPct,
+                  maxPositionExposurePct: RECOMMENDED_RISK_DEFAULTS.maxPositionExposurePct,
+                  maxSimultaneousPositions: RECOMMENDED_RISK_DEFAULTS.maxSimultaneousPositions,
+                  maxLeverage: RECOMMENDED_RISK_DEFAULTS.maxLeverage ?? 5,
+                });
+                setSavedNotice(true);
+                setTimeout(() => setSavedNotice(false), 3000);
+              }}
+              className="rounded border border-slate-200 px-3 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-[#1E2533] dark:text-slate-300 dark:hover:bg-[#161B26]"
             >
-              Save Risk Rules
+              Apply Recommended (1% / 3% / 10% / 20% / 5 / 5x)
             </button>
+            <div className="flex items-center gap-3">
+              <span className="text-xs text-emerald-500">
+                {savedNotice ? 'Risk rules saved and active.' : ''}
+              </span>
+              <button
+                type="submit"
+                className="rounded bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700"
+              >
+                Save Risk Rules
+              </button>
+            </div>
           </div>
         </form>
 

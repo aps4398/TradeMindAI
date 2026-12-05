@@ -1,20 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signOut, type User } from 'firebase/auth';
+import { computeClientHoldingMetrics } from '../shared/instrumentRegistry.ts';
 import { BUILTIN_STRATEGIES } from '../shared/strategies.ts';
 import type {
+  AccountMode,
   AccountState,
   AIChatMessage,
+  AISignalRecord,
   AppNotification,
+  AuditLogEntry,
   BacktestResult,
   BotConfig,
   BotLogEntry,
+  BrokerConnectionSummary,
   DataSource,
   EquityPoint,
+  FeedHealthSnapshot,
   Holding,
+  MonteCarloResult,
+  OrderIntent,
   OrderRecord,
+  OrderType,
+  PositionSide,
   PriceAlert,
+  PricePredictionRecord,
+  RealAccountSnapshot,
   RiskSettings,
   StrategyConfig,
+  StrategyExperimentResult,
   TickerSnapshot,
   Timeframe,
   TradeJournalEntry,
@@ -28,6 +41,7 @@ import { auth } from './lib/firebase.ts';
 import {
   addBotLogInFirestore,
   appendAIChatPairInFirestore,
+  appendAuditLogInFirestore,
   authedFetch,
   cancelPendingOrderInFirestore,
   clearAIChatInFirestore,
@@ -38,25 +52,41 @@ import {
   deleteCustomStrategyInFirestore,
   ensureUserAccountInitialized,
   executeTradeViaServerAndFirestore,
+  finalizePredictionOutcomeInFirestore,
   markAlertTriggeredInFirestore,
   markAllNotificationsReadInFirestore,
   resetDemoAccountInFirestore,
+  saveAISignalInFirestore,
   saveBacktestInFirestore,
   saveCustomStrategyInFirestore,
+  saveMonteCarloInFirestore,
+  savePredictionInFirestore,
+  saveStrategyExperimentInFirestore,
   subscribeUserTradingState,
   toggleTradingHaltInFirestore,
   updateBotConfigInFirestore,
   updateHoldingBracketsInFirestore,
   updateRiskSettingsInFirestore,
+  updateSignalExecutionInFirestore,
 } from './lib/firestoreStore.ts';
+import { AccountConnectionsView } from './views/AccountConnectionsView.tsx';
 import { AIAnalystView } from './views/AIAnalystView.tsx';
+import { AIPredictionsView } from './views/AIPredictionsView.tsx';
+import { AISignalsView } from './views/AISignalsView.tsx';
+import { AnomalyScannerView } from './views/AnomalyScannerView.tsx';
 import { BacktestingView } from './views/BacktestingView.tsx';
+import { ChartsWorkbenchView } from './views/ChartsWorkbenchView.tsx';
 import { LiveMarketsView } from './views/LiveMarketsView.tsx';
+import { MarketSentimentView } from './views/MarketSentimentView.tsx';
+import { MonteCarloView } from './views/MonteCarloView.tsx';
+import { OrderManagementView } from './views/OrderManagementView.tsx';
 import { OverviewView } from './views/OverviewView.tsx';
 import { PortfolioView } from './views/PortfolioView.tsx';
+import { PredictionAccuracyView } from './views/PredictionAccuracyView.tsx';
 import { RiskManagementView } from './views/RiskManagementView.tsx';
 import { SettingsView } from './views/SettingsView.tsx';
 import { StrategyLabView } from './views/StrategyLabView.tsx';
+import { StrategyOptimizerView } from './views/StrategyOptimizerView.tsx';
 import { TradeJournalView } from './views/TradeJournalView.tsx';
 import { TradingTerminalView } from './views/TradingTerminalView.tsx';
 
@@ -69,10 +99,12 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<NavSection>('overview');
   const [selectedSymbol, setSelectedSymbol] = useState<TradingPair>('BTC/USDT');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [accountMode, setAccountMode] = useState<AccountMode>('DEMO');
 
   // Public Market Data State
   const [tickers, setTickers] = useState<TickerSnapshot[]>([]);
   const [dataSource, setDataSource] = useState<DataSource>('BINANCE_LIVE');
+  const [feedHealth, setFeedHealth] = useState<FeedHealthSnapshot | null>(null);
   const [opportunities, setOpportunities] = useState<TradingOpportunity[]>([]);
 
   // Per-User Cloud Firestore Trading State
@@ -89,6 +121,18 @@ export default function App() {
   const [priceAlerts, setPriceAlerts] = useState<PriceAlert[]>([]);
   const [botLogs, setBotLogs] = useState<BotLogEntry[]>([]);
   const [aiMessages, setAiMessages] = useState<AIChatMessage[]>([]);
+  const [predictions, setPredictions] = useState<PricePredictionRecord[]>([]);
+  const [aiSignals, setAiSignals] = useState<AISignalRecord[]>([]);
+  const [strategyExperiments, setStrategyExperiments] = useState<StrategyExperimentResult[]>([]);
+  const [monteCarloRuns, setMonteCarloRuns] = useState<MonteCarloResult[]>([]);
+  const [firestoreAuditLogs, setFirestoreAuditLogs] = useState<AuditLogEntry[]>([]);
+
+  // Server-side Real Broker Connections & Audit State
+  const [connections, setConnections] = useState<BrokerConnectionSummary[]>([]);
+  const [vaultConfiguredViaEnv, setVaultConfiguredViaEnv] = useState(false);
+  const [postgresActive, setPostgresActive] = useState(false);
+  const [realSnapshot, setRealSnapshot] = useState<RealAccountSnapshot | null>(null);
+  const [serverAuditLogs, setServerAuditLogs] = useState<AuditLogEntry[]>([]);
 
   const [backtestPreset, setBacktestPreset] = useState<{
     strategyId: string;
@@ -101,12 +145,31 @@ export default function App() {
   const firedTriggerKeysRef = useRef<Set<string>>(new Set());
   const botTickInFlightRef = useRef(false);
 
+  const realReady = useMemo(
+    () =>
+      connections.some(
+        (c) => c.realTradingActive && c.status === 'CONNECTED' && !c.withdrawalEnabled
+      ),
+    [connections]
+  );
+
+  const mergedAuditLogs = useMemo(() => {
+    const byId = new Map<string, AuditLogEntry>();
+    for (const item of [...serverAuditLogs, ...firestoreAuditLogs]) {
+      byId.set(item.id, item);
+    }
+    return Array.from(byId.values())
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, 120);
+  }, [serverAuditLogs, firestoreAuditLogs]);
+
   // 1. Firebase Authentication Observer
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser);
       setAuthReady(true);
       if (!nextUser) {
+        setAccountMode('DEMO');
         setRawAccount(null);
         setRawHoldings([]);
         setOrders([]);
@@ -118,12 +181,51 @@ export default function App() {
         setPriceAlerts([]);
         setBotLogs([]);
         setAiMessages([]);
+        setPredictions([]);
+        setAiSignals([]);
+        setStrategyExperiments([]);
+        setMonteCarloRuns([]);
+        setFirestoreAuditLogs([]);
+        setConnections([]);
+        setRealSnapshot(null);
+        setServerAuditLogs([]);
         setAccountLoading(false);
         setInitError(null);
         firedTriggerKeysRef.current.clear();
       }
     });
     return unsub;
+  }, []);
+
+  const refreshConnectionsAndRealState = useCallback(async () => {
+    if (!auth.currentUser) return;
+    try {
+      const [connRes, acctRes, auditRes] = await Promise.all([
+        authedFetch('/api/connections'),
+        authedFetch('/api/real/account'),
+        authedFetch('/api/audit'),
+      ]);
+      if (connRes.ok) {
+        const cData = (await connRes.json()) as {
+          connections?: BrokerConnectionSummary[];
+          vaultConfiguredViaEnv?: boolean;
+          postgresActive?: boolean;
+        };
+        setConnections(cData.connections || []);
+        setVaultConfiguredViaEnv(Boolean(cData.vaultConfiguredViaEnv));
+        setPostgresActive(Boolean(cData.postgresActive));
+      }
+      if (acctRes.ok) {
+        const aData = (await acctRes.json()) as { snapshot?: RealAccountSnapshot };
+        setRealSnapshot(aData.snapshot || null);
+      }
+      if (auditRes.ok) {
+        const lData = (await auditRes.json()) as { logs?: AuditLogEntry[] };
+        setServerAuditLogs(lData.logs || []);
+      }
+    } catch {
+      // non-blocking connection/real state refresh
+    }
   }, []);
 
   // 2. Per-User Firestore Initialization & Real-Time Listeners
@@ -155,6 +257,11 @@ export default function App() {
       onAlerts: setPriceAlerts,
       onBotLogs: setBotLogs,
       onAIMessages: setAiMessages,
+      onPredictions: setPredictions,
+      onSignals: setAiSignals,
+      onStrategyExperiments: setStrategyExperiments,
+      onMonteCarloRuns: setMonteCarloRuns,
+      onAuditLogs: setFirestoreAuditLogs,
     });
 
     return unsub;
@@ -173,11 +280,13 @@ export default function App() {
       }
     });
 
+    void refreshConnectionsAndRealState();
+
     return () => {
       active = false;
       if (unsub) unsub();
     };
-  }, [user, bootUserFirestore]);
+  }, [user, bootUserFirestore, refreshConnectionsAndRealState]);
 
   // 3. Theme Sync
   useEffect(() => {
@@ -193,9 +302,10 @@ export default function App() {
 
     const loadInitialMarkets = async () => {
       try {
-        const [mktRes, oppRes] = await Promise.all([
+        const [mktRes, oppRes, healthRes] = await Promise.all([
           fetch('/api/markets'),
           fetch('/api/markets/opportunities'),
+          fetch('/api/markets/health'),
         ]);
         if (mktRes.ok) {
           const data = (await mktRes.json()) as {
@@ -208,6 +318,10 @@ export default function App() {
         if (oppRes.ok) {
           const oppData = (await oppRes.json()) as { opportunities: TradingOpportunity[] };
           setOpportunities(oppData.opportunities || []);
+        }
+        if (healthRes.ok) {
+          const hData = (await healthRes.json()) as FeedHealthSnapshot;
+          setFeedHealth(hData);
         }
       } catch {
         // retry via interval
@@ -248,7 +362,10 @@ export default function App() {
 
     const poll = setInterval(async () => {
       try {
-        const res = await fetch('/api/markets');
+        const [res, healthRes] = await Promise.all([
+          fetch('/api/markets'),
+          fetch('/api/markets/health'),
+        ]);
         if (res.ok) {
           const data = (await res.json()) as {
             tickers: TickerSnapshot[];
@@ -256,6 +373,10 @@ export default function App() {
           };
           setTickers(data.tickers);
           setDataSource(data.dataSource);
+        }
+        if (healthRes.ok) {
+          const hData = (await healthRes.json()) as FeedHealthSnapshot;
+          setFeedHealth(hData);
         }
       } catch {
         // ignore poll failure
@@ -283,31 +404,33 @@ export default function App() {
     };
   }, []);
 
-  // 5. Real-Time Mark-to-Market Valuation
+  // 5. Real-Time Mark-to-Market Valuation (Two-Way Long & Short + Margin + Funding Carry)
   const liveComputed = useMemo(() => {
     if (!rawAccount) return null;
     const priceMap = new Map(tickers.map((t) => [t.symbol, t.price]));
     let holdingsValue = 0;
-    let totalCostBasis = 0;
+    let usedMargin = 0;
+    let unrealizedPnl = 0;
+    let longExposureUsd = 0;
+    let shortExposureUsd = 0;
+    let accruedFundingOpen = 0;
 
     const marked = rawHoldings.map((h) => {
       const currentPrice = priceMap.get(h.symbol) ?? h.currentPrice;
-      const marketValue = h.quantity * currentPrice;
-      const unrealizedPnl = marketValue - h.costBasis;
-      const unrealizedPnlPct = h.costBasis > 0 ? (unrealizedPnl / h.costBasis) * 100 : 0;
-      holdingsValue += marketValue;
-      totalCostBasis += h.costBasis;
-      return {
-        ...h,
-        currentPrice,
-        marketValue,
-        unrealizedPnl,
-        unrealizedPnlPct,
-      };
+      const metrics = computeClientHoldingMetrics(h, currentPrice);
+      holdingsValue += metrics.marketValue;
+      usedMargin += metrics.marginUsed;
+      unrealizedPnl += metrics.unrealizedPnl;
+      accruedFundingOpen += metrics.accumulatedFunding;
+      if (metrics.side === 'LONG') {
+        longExposureUsd += metrics.marketValue;
+      } else {
+        shortExposureUsd += metrics.marketValue;
+      }
+      return metrics;
     });
 
-    const totalEquity = rawAccount.availableCash + holdingsValue;
-    const unrealizedPnl = holdingsValue - totalCostBasis;
+    const totalEquity = rawAccount.availableCash + usedMargin + unrealizedPnl;
     const todaysPnl = totalEquity - rawAccount.dailyStartEquity;
     const dailyPnlPct =
       rawAccount.dailyStartEquity > 0 ? (todaysPnl / rawAccount.dailyStartEquity) * 100 : 0;
@@ -331,42 +454,149 @@ export default function App() {
 
     const account: AccountState = {
       ...rawAccount,
-      holdingsValue,
-      totalEquity,
-      unrealizedPnl,
-      todaysPnl,
+      holdingsValue: Math.round(holdingsValue * 10000) / 10000,
+      totalEquity: Math.round(totalEquity * 10000) / 10000,
+      unrealizedPnl: Math.round(unrealizedPnl * 10000) / 10000,
+      todaysPnl: Math.round(todaysPnl * 10000) / 10000,
       dailyPnlPct,
       totalReturnPct,
       winRatePct,
       activePositionsCount: holdings.length,
       currentDrawdownPct,
       maxDrawdownPct: Math.max(rawAccount.maxDrawdownPct, currentDrawdownPct),
+      usedMargin: Math.round(usedMargin * 10000) / 10000,
+      freeMargin: rawAccount.availableCash,
+      longExposureUsd: Math.round(longExposureUsd * 10000) / 10000,
+      shortExposureUsd: Math.round(shortExposureUsd * 10000) / 10000,
+      totalFundingPaid: Math.round(((rawAccount.totalFundingPaid || 0) + accruedFundingOpen) * 10000) / 10000,
     };
 
     return { account, holdings };
   }, [rawAccount, rawHoldings, tickers, journal]);
 
-  // 6. Live Price Trigger Monitor (Pending Limit Fills, SL/TP Brackets, Price Alerts)
+  // 6. Live Price Trigger Monitor (Pending Conditional/Limit/OCO Fills, SL/TP Brackets, Price Alerts)
   useEffect(() => {
     if (!user || !liveComputed || tickers.length === 0) return;
     if (triggerInFlightRef.current) return;
 
     const priceMap = new Map(tickers.map((t) => [t.symbol, t.price]));
-    const pendingLimit = orders.find((o) => {
-      if (o.status !== 'PENDING' || o.limitPrice === null) return false;
-      if (firedTriggerKeysRef.current.has(`lim_${o.id}`)) return false;
+
+    type PendingMatch = {
+      order: OrderRecord;
+      execType: OrderType;
+      limitPrice: number | null;
+      triggerPrice: number | null;
+      reason: string;
+    };
+
+    let matchedPending: PendingMatch | null = null;
+    for (const o of orders) {
+      if (o.status !== 'PENDING' || firedTriggerKeysRef.current.has(`lim_${o.id}`)) continue;
       const p = priceMap.get(o.symbol);
+      if (!p) continue;
+
+      const lim = o.limitPrice ?? null;
+      const trig = o.triggerPrice ?? null;
+      const ocoTarget = o.ocoTargetPrice ?? null;
+      const ocoStop = o.ocoStopPrice ?? null;
+
+      if (o.type === 'LIMIT' && lim !== null) {
+        if ((o.side === 'BUY' && p <= lim) || (o.side === 'SELL' && p >= lim)) {
+          matchedPending = {
+            order: o,
+            execType: 'LIMIT',
+            limitPrice: lim,
+            triggerPrice: null,
+            reason: `Limit ${o.side} filled at $${lim.toLocaleString()}`,
+          };
+          break;
+        }
+      } else if (o.type === 'STOP_MARKET' && trig !== null) {
+        if ((o.side === 'BUY' && p >= trig) || (o.side === 'SELL' && p <= trig)) {
+          matchedPending = {
+            order: o,
+            execType: 'MARKET',
+            limitPrice: null,
+            triggerPrice: null,
+            reason: `Stop-Market ${o.side} triggered @ $${p.toLocaleString()} (trigger $${trig.toLocaleString()})`,
+          };
+          break;
+        }
+      } else if (o.type === 'STOP_LIMIT' && trig !== null && lim !== null) {
+        const stopHit = (o.side === 'BUY' && p >= trig) || (o.side === 'SELL' && p <= trig);
+        const limitSatisfied = (o.side === 'BUY' && p <= lim) || (o.side === 'SELL' && p >= lim);
+        if (stopHit && limitSatisfied) {
+          matchedPending = {
+            order: o,
+            execType: 'LIMIT',
+            limitPrice: lim,
+            triggerPrice: null,
+            reason: `Stop-Limit ${o.side} triggered & filled @ $${lim.toLocaleString()}`,
+          };
+          break;
+        }
+      } else if (o.type === 'TAKE_PROFIT' && trig !== null) {
+        if ((o.side === 'BUY' && p <= trig) || (o.side === 'SELL' && p >= trig)) {
+          matchedPending = {
+            order: o,
+            execType: 'LIMIT',
+            limitPrice: trig,
+            triggerPrice: null,
+            reason: `Take-Profit ${o.side} triggered @ $${trig.toLocaleString()}`,
+          };
+          break;
+        }
+      } else if (o.type === 'OCO' && ocoTarget !== null && ocoStop !== null) {
+        const targetHit =
+          (o.side === 'SELL' && p >= ocoTarget) ||
+          (o.side === 'BUY' && p <= ocoTarget);
+        const stopHit =
+          (o.side === 'SELL' && p <= ocoStop) ||
+          (o.side === 'BUY' && p >= ocoStop);
+        if (targetHit) {
+          matchedPending = {
+            order: o,
+            execType: 'LIMIT',
+            limitPrice: ocoTarget,
+            triggerPrice: null,
+            reason: `OCO Target leg filled @ $${ocoTarget.toLocaleString()} (stop leg cancelled)`,
+          };
+          break;
+        } else if (stopHit) {
+          matchedPending = {
+            order: o,
+            execType: 'MARKET',
+            limitPrice: null,
+            triggerPrice: null,
+            reason: `OCO Stop leg triggered @ $${p.toLocaleString()} (target leg cancelled)`,
+          };
+          break;
+        }
+      }
+    }
+
+    const liquidatedHolding = liveComputed.holdings.find((h) => {
+      if (h.liquidationPrice === null || h.quantity <= 0) return false;
+      const p = priceMap.get(h.symbol);
       if (!p) return false;
-      return (o.side === 'BUY' && p <= o.limitPrice) || (o.side === 'SELL' && p >= o.limitPrice);
+      const liqHit =
+        h.side === 'LONG' ? p <= h.liquidationPrice : p >= h.liquidationPrice;
+      if (!liqHit) return false;
+      const key = `liq_${h.symbol}_${h.side}_${h.updatedAt}`;
+      return !firedTriggerKeysRef.current.has(key);
     });
 
     const bracketHolding = liveComputed.holdings.find((h) => {
       const p = priceMap.get(h.symbol);
       if (!p) return false;
-      const slHit = h.stopLoss !== null && p <= h.stopLoss;
-      const tpHit = h.takeProfit !== null && p >= h.takeProfit;
+      const slHit =
+        h.stopLoss !== null &&
+        (h.side === 'LONG' ? p <= h.stopLoss : p >= h.stopLoss);
+      const tpHit =
+        h.takeProfit !== null &&
+        (h.side === 'LONG' ? p >= h.takeProfit : p <= h.takeProfit);
       if (!slHit && !tpHit) return false;
-      const key = `brk_${h.symbol}_${h.updatedAt}`;
+      const key = `brk_${h.symbol}_${h.side}_${h.updatedAt}`;
       return !firedTriggerKeysRef.current.has(key);
     });
 
@@ -379,13 +609,41 @@ export default function App() {
         })
       : undefined;
 
-    if (!pendingLimit && !bracketHolding && !triggeredAlert) return;
+    if (!liquidatedHolding && !matchedPending && !bracketHolding && !triggeredAlert) return;
 
     const runTriggers = async () => {
       triggerInFlightRef.current = true;
       try {
-        if (pendingLimit) {
-          const trigKey = `lim_${pendingLimit.id}`;
+        if (liquidatedHolding) {
+          const p = priceMap.get(liquidatedHolding.symbol)!;
+          const trigKey = `liq_${liquidatedHolding.symbol}_${liquidatedHolding.side}_${liquidatedHolding.updatedAt}`;
+          firedTriggerKeysRef.current.add(trigKey);
+          const intent: OrderIntent =
+            liquidatedHolding.side === 'LONG' ? 'CLOSE_LONG' : 'CLOSE_SHORT';
+          const exSide = liquidatedHolding.side === 'LONG' ? 'SELL' : 'BUY';
+          await executeTradeViaServerAndFirestore({
+            uid: user.uid,
+            account: liveComputed.account,
+            holdings: liveComputed.holdings,
+            riskSettings,
+            journal,
+            clientOrderId: trigKey,
+            payload: {
+              symbol: liquidatedHolding.symbol,
+              side: exSide,
+              positionSide: liquidatedHolding.side,
+              intent,
+              leverage: liquidatedHolding.leverage,
+              type: 'MARKET',
+              quantity: liquidatedHolding.quantity,
+              isLiquidation: true,
+              strategyName: 'Margin Liquidation Engine',
+              reason: `Automatic ${liquidatedHolding.side} liquidation @ $${p.toLocaleString()} (Liq threshold $${liquidatedHolding.liquidationPrice?.toLocaleString()})`,
+            },
+          });
+        } else if (matchedPending) {
+          const { order: pending, execType, limitPrice: lim, triggerPrice: trig, reason } = matchedPending;
+          const trigKey = `lim_${pending.id}`;
           firedTriggerKeysRef.current.add(trigKey);
           await executeTradeViaServerAndFirestore({
             uid: user.uid,
@@ -393,25 +651,36 @@ export default function App() {
             holdings: liveComputed.holdings,
             riskSettings,
             journal,
-            existingPendingOrderId: pendingLimit.id,
+            existingPendingOrderId: pending.id,
             clientOrderId: trigKey,
             payload: {
-              symbol: pendingLimit.symbol,
-              side: pendingLimit.side,
-              type: 'LIMIT',
-              quantity: pendingLimit.quantity,
-              limitPrice: pendingLimit.limitPrice,
-              stopLoss: pendingLimit.stopLoss,
-              takeProfit: pendingLimit.takeProfit,
-              strategyName: pendingLimit.strategyName,
-              reason: `Limit ${pendingLimit.side} filled at $${pendingLimit.limitPrice?.toLocaleString()}`,
+              symbol: pending.symbol,
+              side: pending.side,
+              positionSide: pending.positionSide,
+              intent: pending.intent,
+              leverage: pending.leverage,
+              type: execType,
+              quantity: pending.quantity,
+              limitPrice: lim,
+              triggerPrice: trig,
+              stopLoss: pending.stopLoss,
+              takeProfit: pending.takeProfit,
+              strategyName: pending.strategyName,
+              reason,
             },
           });
         } else if (bracketHolding) {
           const p = priceMap.get(bracketHolding.symbol)!;
-          const slHit = bracketHolding.stopLoss !== null && p <= bracketHolding.stopLoss;
-          const trigKey = `brk_${bracketHolding.symbol}_${bracketHolding.updatedAt}`;
+          const slHit =
+            bracketHolding.stopLoss !== null &&
+            (bracketHolding.side === 'LONG'
+              ? p <= bracketHolding.stopLoss
+              : p >= bracketHolding.stopLoss);
+          const trigKey = `brk_${bracketHolding.symbol}_${bracketHolding.side}_${bracketHolding.updatedAt}`;
           firedTriggerKeysRef.current.add(trigKey);
+          const intent: OrderIntent =
+            bracketHolding.side === 'LONG' ? 'CLOSE_LONG' : 'CLOSE_SHORT';
+          const exSide = bracketHolding.side === 'LONG' ? 'SELL' : 'BUY';
           await executeTradeViaServerAndFirestore({
             uid: user.uid,
             account: liveComputed.account,
@@ -421,13 +690,16 @@ export default function App() {
             clientOrderId: trigKey,
             payload: {
               symbol: bracketHolding.symbol,
-              side: 'SELL',
+              side: exSide,
+              positionSide: bracketHolding.side,
+              intent,
+              leverage: bracketHolding.leverage,
               type: 'MARKET',
               quantity: bracketHolding.quantity,
               strategyName: slHit ? 'Stop-Loss Guard' : 'Take-Profit Target',
               reason: slHit
-                ? `Stop-loss triggered @ $${p.toLocaleString()}`
-                : `Take-profit triggered @ $${p.toLocaleString()}`,
+                ? `${bracketHolding.side} Stop-loss triggered @ $${p.toLocaleString()}`
+                : `${bracketHolding.side} Take-profit triggered @ $${p.toLocaleString()}`,
             },
           });
         } else if (triggeredAlert) {
@@ -478,7 +750,7 @@ export default function App() {
       let pnlDeltaTotal = 0;
 
       for (const ev of evalData.evaluations) {
-        const existingPos = workingHoldings.find((h) => h.symbol === ev.symbol);
+        const existingPos = workingHoldings.find((h) => h.symbol === ev.symbol && h.side === 'LONG');
         let actionTaken = 'Monitored (No trade)';
         let orderId: string | null = null;
 
@@ -500,6 +772,9 @@ export default function App() {
               payload: {
                 symbol: ev.symbol,
                 side: 'BUY',
+                positionSide: 'LONG',
+                intent: 'OPEN_LONG',
+                leverage: 1,
                 type: 'MARKET',
                 quantity: qty,
                 stopLoss: sl,
@@ -511,7 +786,7 @@ export default function App() {
             if (tradeRes.success && tradeRes.order) {
               orderId = tradeRes.order.id;
               totalTradesDelta += 1;
-              actionTaken = `Executed BUY ${qty} ${ev.symbol} @ $${tradeRes.order.filledPrice?.toLocaleString()}`;
+              actionTaken = `Executed OPEN_LONG ${qty} ${ev.symbol} @ $${tradeRes.order.filledPrice?.toLocaleString()}`;
               workingAccount = {
                 ...workingAccount,
                 availableCash: Math.max(0, workingAccount.availableCash - qty * ev.price),
@@ -530,6 +805,9 @@ export default function App() {
             payload: {
               symbol: ev.symbol,
               side: 'SELL',
+              positionSide: 'LONG',
+              intent: 'CLOSE_LONG',
+              leverage: existingPos.leverage,
               type: 'MARKET',
               quantity: existingPos.quantity,
               strategyName: `Bot: ${strategy.name}`,
@@ -540,8 +818,10 @@ export default function App() {
             orderId = tradeRes.order.id;
             totalTradesDelta += 1;
             pnlDeltaTotal += tradeRes.realizedPnlDelta || 0;
-            actionTaken = `Executed SELL ${existingPos.quantity} ${ev.symbol} @ $${tradeRes.order.filledPrice?.toLocaleString()}`;
-            workingHoldings = workingHoldings.filter((h) => h.symbol !== ev.symbol);
+            actionTaken = `Executed CLOSE_LONG ${existingPos.quantity} ${ev.symbol} @ $${tradeRes.order.filledPrice?.toLocaleString()}`;
+            workingHoldings = workingHoldings.filter(
+              (h) => !(h.symbol === ev.symbol && h.side === 'LONG')
+            );
           } else {
             actionTaken = `Sell rejected: ${tradeRes.error || 'Rejected'}`;
           }
@@ -584,11 +864,18 @@ export default function App() {
   const handlePlaceOrder = async (payload: {
     symbol: TradingPair;
     side: 'BUY' | 'SELL';
-    type: 'MARKET' | 'LIMIT';
+    positionSide?: PositionSide;
+    intent?: OrderIntent;
+    leverage?: number;
+    type: OrderType;
     quantity: number;
     limitPrice?: number | null;
+    triggerPrice?: number | null;
+    ocoTargetPrice?: number | null;
+    ocoStopPrice?: number | null;
     stopLoss?: number | null;
     takeProfit?: number | null;
+    strategyName?: string;
     reason?: string;
   }) => {
     if (!user || !liveComputed) {
@@ -604,18 +891,125 @@ export default function App() {
     });
   };
 
-  const handleCancelOrder = async (id: string) => {
+  const handleCancelOrder = async (id: string, symbol?: string) => {
     if (!user) return;
-    await cancelPendingOrderInFirestore(user.uid, id);
+    await cancelPendingOrderInFirestore(user.uid, id, symbol);
+  };
+
+  const handleRecordAudit = useCallback(
+    async (entry: AuditLogEntry) => {
+      setServerAuditLogs((prev) => [entry, ...prev.filter((p) => p.id !== entry.id)].slice(0, 120));
+      if (user) {
+        try {
+          await appendAuditLogInFirestore(user.uid, {
+            id: entry.id,
+            mode: entry.mode,
+            eventType: entry.eventType,
+            symbol: entry.symbol,
+            summary: entry.summary,
+            details: entry.details,
+          });
+        } catch {
+          // non-blocking Firestore audit backup
+        }
+      }
+    },
+    [user]
+  );
+
+  const handleExecuteRealOrder = async (payload: {
+    connectionId?: string;
+    clientOrderId: string;
+    symbol: TradingPair;
+    side: 'BUY' | 'SELL';
+    positionSide?: PositionSide;
+    intent?: OrderIntent;
+    leverage?: number;
+    type: OrderType;
+    quantity: number;
+    limitPrice?: number | null;
+    triggerPrice?: number | null;
+    ocoTargetPrice?: number | null;
+    ocoStopPrice?: number | null;
+    confirmedRealMoney: boolean;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const res = await authedFetch('/api/real/orders', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...payload,
+          riskSettings,
+        }),
+      });
+      const data = (await res.json()) as {
+        success?: boolean;
+        error?: string;
+        auditEntry?: AuditLogEntry;
+      };
+      if (data.auditEntry) {
+        await handleRecordAudit(data.auditEntry);
+      }
+      if (!res.ok || !data.success) {
+        return { ok: false, error: data.error || 'Real broker order failed.' };
+      }
+      await refreshConnectionsAndRealState();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Real execution failed.' };
+    }
+  };
+
+  const handleCancelRealOrder = async (
+    orderId: string,
+    symbol?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    try {
+      const qs = new URLSearchParams();
+      if (symbol) qs.set('symbol', symbol);
+      const res = await authedFetch(`/api/real/orders/${encodeURIComponent(orderId)}?${qs.toString()}`, {
+        method: 'DELETE',
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        auditEntry?: AuditLogEntry;
+      };
+      if (data.auditEntry) {
+        await handleRecordAudit(data.auditEntry);
+      }
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || 'Real order cancellation failed.' };
+      }
+      await refreshConnectionsAndRealState();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : 'Real order cancellation failed.' };
+    }
+  };
+
+  const handleReconcileRealOrders = async () => {
+    try {
+      const res = await authedFetch('/api/real/orders/reconcile', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { snapshot?: RealAccountSnapshot };
+        setRealSnapshot(data.snapshot || null);
+      }
+    } catch {
+      // non-blocking reconcile
+    }
   };
 
   const handleUpdateBrackets = async (
     symbol: TradingPair,
     stopLoss: number | null,
-    takeProfit: number | null
+    takeProfit: number | null,
+    side: PositionSide = 'LONG'
   ) => {
     if (!user) return;
-    await updateHoldingBracketsInFirestore(user.uid, symbol, stopLoss, takeProfit);
+    await updateHoldingBracketsInFirestore(user.uid, symbol, stopLoss, takeProfit, side);
   };
 
   const handleUpdateRiskSettings = async (patch: Partial<RiskSettings>) => {
@@ -776,6 +1170,8 @@ export default function App() {
         onCloseMobile={() => setMobileNavOpen(false)}
         botStatus={botConfig.status}
         tradingHalted={account.tradingHalted}
+        accountMode={accountMode}
+        realReady={realReady}
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
@@ -783,6 +1179,10 @@ export default function App() {
           activeSection={activeSection}
           tickers={tickers}
           dataSource={dataSource}
+          feedHealth={feedHealth}
+          accountMode={accountMode}
+          realReady={realReady}
+          onChangeMode={setAccountMode}
           notifications={notifications}
           traderName={riskSettings.traderName}
           userEmail={user.email}
@@ -831,6 +1231,63 @@ export default function App() {
             />
           )}
 
+          {activeSection === 'charts' && (
+            <ChartsWorkbenchView
+              tickers={tickers}
+              selectedSymbol={selectedSymbol}
+              onSelectSymbol={setSelectedSymbol}
+              theme={riskSettings.theme}
+              feedHealth={feedHealth}
+              onNavigate={setActiveSection}
+            />
+          )}
+
+          {activeSection === 'orders' && (
+            <OrderManagementView
+              accountMode={accountMode}
+              onChangeMode={setAccountMode}
+              tickers={tickers}
+              selectedSymbol={selectedSymbol}
+              onSelectSymbol={setSelectedSymbol}
+              account={account}
+              holdings={holdings}
+              demoOrders={orders}
+              riskSettings={riskSettings}
+              connections={connections}
+              realSnapshot={realSnapshot}
+              onPlaceDemoOrder={handlePlaceOrder}
+              onCancelDemoOrder={handleCancelOrder}
+              onExecuteRealOrder={handleExecuteRealOrder}
+              onCancelRealOrder={handleCancelRealOrder}
+              onReconcileRealOrders={handleReconcileRealOrders}
+              onNavigate={setActiveSection}
+            />
+          )}
+
+          {activeSection === 'predictions' && (
+            <AIPredictionsView
+              selectedSymbol={selectedSymbol}
+              onSelectSymbol={setSelectedSymbol}
+              predictions={predictions}
+              onSavePrediction={(pred) => savePredictionInFirestore(user.uid, pred)}
+              account={account}
+              holdings={holdings}
+              journal={journal}
+              theme={riskSettings.theme}
+            />
+          )}
+
+          {activeSection === 'accuracy' && (
+            <PredictionAccuracyView
+              predictions={predictions}
+              onFinalizeEvaluated={async (evaluated) => {
+                for (const item of evaluated) {
+                  await finalizePredictionOutcomeInFirestore(user.uid, item);
+                }
+              }}
+            />
+          )}
+
           {activeSection === 'analyst' && (
             <AIAnalystView
               selectedSymbol={selectedSymbol}
@@ -845,8 +1302,58 @@ export default function App() {
             />
           )}
 
+          {activeSection === 'signals' && (
+            <AISignalsView
+              signals={aiSignals}
+              account={account}
+              holdings={holdings}
+              riskSettings={riskSettings}
+              onSaveSignals={async (sigs) => {
+                for (const s of sigs) {
+                  await saveAISignalInFirestore(user.uid, s);
+                }
+              }}
+              onUpdateSignalExecution={(signalId, status, orderId) =>
+                updateSignalExecutionInFirestore(user.uid, signalId, status, orderId)
+              }
+              onPlaceOrder={handlePlaceOrder}
+            />
+          )}
+
+          {activeSection === 'sentiment' && <MarketSentimentView />}
+
+          {activeSection === 'anomalies' && (
+            <AnomalyScannerView
+              onSelectSymbolAndNavigate={(sym, sec) => {
+                setSelectedSymbol(sym);
+                setActiveSection(sec);
+              }}
+            />
+          )}
+
+          {activeSection === 'optimizer' && (
+            <StrategyOptimizerView
+              experiments={strategyExperiments}
+              onSaveExperiment={(exp) => saveStrategyExperimentInFirestore(user.uid, exp)}
+              onSaveStrategy={handleSaveStrategy}
+            />
+          )}
+
+          {activeSection === 'montecarlo' && (
+            <MonteCarloView
+              account={account}
+              holdings={holdings}
+              runs={monteCarloRuns}
+              onSaveRun={(run) => saveMonteCarloInFirestore(user.uid, run)}
+            />
+          )}
+
           {activeSection === 'terminal' && (
             <TradingTerminalView
+              accountMode={accountMode}
+              feedHealth={feedHealth}
+              connections={connections}
+              realSnapshot={realSnapshot}
               tickers={tickers}
               selectedSymbol={selectedSymbol}
               onSelectSymbol={setSelectedSymbol}
@@ -855,8 +1362,10 @@ export default function App() {
               orders={orders}
               riskSettings={riskSettings}
               onPlaceOrder={handlePlaceOrder}
+              onExecuteRealOrder={handleExecuteRealOrder}
               onCancelOrder={handleCancelOrder}
               onUpdateBrackets={handleUpdateBrackets}
+              onNavigate={setActiveSection}
             />
           )}
 
@@ -893,9 +1402,29 @@ export default function App() {
             <PortfolioView
               account={account}
               holdings={holdings}
+              realSnapshot={realSnapshot}
               orders={orders}
               equityHistory={equityHistory}
               theme={riskSettings.theme}
+              onQuickCloseDemo={async ({ symbol, side, quantity: closeQty, isFull }) => {
+                await handlePlaceOrder({
+                  symbol,
+                  side: side === 'LONG' ? 'SELL' : 'BUY',
+                  positionSide: side,
+                  intent:
+                    side === 'LONG'
+                      ? isFull
+                        ? 'CLOSE_LONG'
+                        : 'REDUCE_LONG'
+                      : isFull
+                        ? 'CLOSE_SHORT'
+                        : 'REDUCE_SHORT',
+                  type: 'MARKET',
+                  quantity: closeQty,
+                  reason: isFull ? `Portfolio Close 100% ${side}` : `Portfolio Reduce ${side}`,
+                });
+              }}
+              onUpdateBrackets={handleUpdateBrackets}
               onOpenInTerminal={(sym) => {
                 setSelectedSymbol(sym);
                 setActiveSection('terminal');
@@ -913,7 +1442,21 @@ export default function App() {
             />
           )}
 
-          {activeSection === 'journal' && <TradeJournalView journal={journal} />}
+          {activeSection === 'journal' && (
+            <TradeJournalView journal={journal} auditLogs={mergedAuditLogs} />
+          )}
+
+          {activeSection === 'connections' && (
+            <AccountConnectionsView
+              connections={connections}
+              vaultConfiguredViaEnv={vaultConfiguredViaEnv}
+              postgresActive={postgresActive}
+              realSnapshot={realSnapshot}
+              auditLogs={mergedAuditLogs}
+              onConnectionsChanged={refreshConnectionsAndRealState}
+              onRecordAudit={handleRecordAudit}
+            />
+          )}
 
           {activeSection === 'settings' && (
             <SettingsView
